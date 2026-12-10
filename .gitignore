@@ -1,0 +1,10 @@
+# Rust build artifacts
+/target/
+
+# Local secrets & environment files
+.env
+.env.*
+*.secret
+
+# Internal agent project memory (never commit/push)
+.project-memory/

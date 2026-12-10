@@ -1,0 +1,32 @@
+[package]
+name = "spotify-lite"
+version = "0.3.0"
+edition = "2024"
+description = "Ultra-lightweight (~25 MB RAM) native Rust music player — search any song or artist, 0% ads"
+
+[dependencies]
+# Lightweight native GUI (no image bloat; defaults to tiny-skia ~25 MB RAM)
+iced = { version = "0.14", features = ["tokio"] }
+
+# Native Windows WASAPI audio playback with pure-Rust MP3/M4A/AAC decoders
+rodio = { version = "0.20", default-features = false, features = ["symphonia-mp3", "symphonia-aac", "symphonia-isomp4", "symphonia-vorbis"] }
+
+# Async runtime & HTTPS client (only for 1-time yt-dlp.exe download if missing)
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+url = "2"
+
+# Serialization & standard Windows paths
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+directories = "6"
+
+# Error handling & logging
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
