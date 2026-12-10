@@ -13,6 +13,7 @@ use crate::audio::{AudioCmd, AudioEvent, AudioHandle};
 use crate::domain::{ActiveTab, QueueState, Track, clamp_volume, format_duration};
 use crate::library::{self, UserLibrary};
 use crate::provider;
+use crate::setup::{self, SetupReport};
 use crate::tray::{TrayAction, TrayHandle};
 
 const BG_DARK: Color = Color::from_rgb(0.067, 0.071, 0.082);
@@ -40,6 +41,8 @@ pub enum AppMsg {
     ToggleLike(Track),
     DownloadYtDlp,
     YtDlpDone(Result<PathBuf, String>),
+    RunSetup,
+    SetupDone(SetupReport),
     WindowCloseRequested(window::Id),
     RestoreWindow(Option<window::Id>),
     Tick,
@@ -61,6 +64,7 @@ pub struct PlayerApp {
     volume: f32,
     ytdlp_ready: bool,
     downloading_ytdlp: bool,
+    installing_setup: bool,
     status_text: String,
     status_error: bool,
     play_gen: u64,
@@ -125,6 +129,7 @@ impl PlayerApp {
                 volume: 0.8,
                 ytdlp_ready,
                 downloading_ytdlp: false,
+                installing_setup: false,
                 status_text,
                 status_error: false,
                 play_gen: 0,
@@ -312,7 +317,7 @@ impl PlayerApp {
                 Task::none()
             }
             AppMsg::DownloadYtDlp => {
-                if self.downloading_ytdlp {
+                if self.downloading_ytdlp || self.installing_setup {
                     return Task::none();
                 }
                 self.downloading_ytdlp = true;
@@ -336,6 +341,26 @@ impl PlayerApp {
                         self.status_text = err;
                     }
                 }
+                Task::none()
+            }
+            AppMsg::RunSetup => {
+                if self.installing_setup || self.downloading_ytdlp {
+                    return Task::none();
+                }
+                self.installing_setup = true;
+                self.status_error = false;
+                self.status_text =
+                    "Đang cài đặt môi trường (yt-dlp, ffmpeg, Deno) & tạo shortcut Desktop..."
+                        .into();
+                Task::perform(setup::run_one_click_setup(), AppMsg::SetupDone)
+            }
+            AppMsg::SetupDone(report) => {
+                self.installing_setup = false;
+                if report.ytdlp_ok {
+                    self.ytdlp_ready = true;
+                }
+                self.status_error = !report.is_core_ok();
+                self.status_text = report.summary_text();
                 Task::none()
             }
             AppMsg::WindowCloseRequested(id) => {
@@ -453,13 +478,22 @@ impl PlayerApp {
             )
             .padding([8, 12])
             .style(green_btn);
-            if !self.downloading_ytdlp {
+            if !self.downloading_ytdlp && !self.installing_setup {
                 dl = dl.on_press(AppMsg::DownloadYtDlp);
             }
             dl.into()
         };
 
-        let top_bar = row![search_input, search_btn, engine_elem]
+        let mut setup_btn = button(
+            text(if self.installing_setup { "Đang cài..." } else { "Cài đặt" }).size(12),
+        )
+        .padding([8, 12])
+        .style(surface_btn);
+        if !self.installing_setup && !self.downloading_ytdlp {
+            setup_btn = setup_btn.on_press(AppMsg::RunSetup);
+        }
+
+        let top_bar = row![search_input, search_btn, setup_btn, engine_elem]
             .spacing(10)
             .align_y(Alignment::Center);
 
@@ -704,6 +738,28 @@ fn row_btn_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Sty
             },
             ..Default::default()
         }
+    }
+}
+
+fn surface_btn(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered => SURFACE_HOVER,
+        button::Status::Disabled => BG_DARK,
+        _ => SURFACE,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: if matches!(status, button::Status::Disabled) {
+            TEXT_MUTED
+        } else {
+            TEXT_WHITE
+        },
+        border: Border {
+            color: Color::from_rgb(0.22, 0.24, 0.28),
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..Default::default()
     }
 }
 

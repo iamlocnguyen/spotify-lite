@@ -4,7 +4,8 @@
 //! files so `rodio` (`symphonia-mp3`) decodes and seeks with 100% reliability.
 //! Falls back to `.m4a` when `ffmpeg` is absent.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -58,6 +59,86 @@ struct YtDlpEntry {
     webpage_url: Option<String>,
 }
 
+/// Minimum size & version-check metadata for each managed runtime binary.
+#[derive(Debug, Clone, Copy)]
+pub struct ToolSpec {
+    pub file: &'static str,
+    pub min_len: u64,
+    pub version_arg: &'static str,
+}
+
+pub const TOOL_YTDLP: ToolSpec = ToolSpec {
+    file: "yt-dlp.exe",
+    min_len: 5_000_000,
+    version_arg: "--version",
+};
+pub const TOOL_FFMPEG: ToolSpec = ToolSpec {
+    file: "ffmpeg.exe",
+    min_len: 20_000_000,
+    version_arg: "-version",
+};
+pub const TOOL_FFPROBE: ToolSpec = ToolSpec {
+    file: "ffprobe.exe",
+    min_len: 20_000_000,
+    version_arg: "-version",
+};
+pub const TOOL_DENO: ToolSpec = ToolSpec {
+    file: "deno.exe",
+    min_len: 30_000_000,
+    version_arg: "--version",
+};
+
+/// Fast structural check used by binary resolvers: verifies `path` is a regular
+/// file meeting `tool.min_len` and starting with a Windows PE `MZ` header.
+pub fn is_plausible_exe(path: &Path, tool: ToolSpec) -> bool {
+    let size_ok = fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() >= tool.min_len);
+    let mut magic = [0u8; 2];
+    size_ok
+        && File::open(path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok()
+        && &magic == b"MZ"
+}
+
+/// Checks whether `dir` is the `spotify-lite` Cargo repository root.
+fn is_our_repo_root(dir: &Path) -> bool {
+    fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|s| {
+        s.lines()
+            .any(|l| l.split_whitespace().collect::<String>() == r#"name="spotify-lite""#)
+    })
+}
+
+/// Resolves the portable application root directory from an executable path.
+///
+/// When running from `<repo>\target\{release,debug}\spotify-lite.exe` (or
+/// `target\<triple>\release\...`), resolves to `<repo>`; otherwise uses the
+/// executable's own directory for standalone distribution.
+pub fn app_root_from_exe(exe: &Path) -> PathBuf {
+    let exe_dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    exe_dir
+        .ancestors()
+        .filter(|d| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target")))
+        .filter_map(Path::parent)
+        .find(|repo| is_our_repo_root(repo))
+        .unwrap_or(exe_dir)
+        .to_path_buf()
+}
+
+/// Resolves the portable application root directory for the running executable.
+pub fn app_root_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok().map(|p| app_root_from_exe(&p))
+}
+
+/// Resolves the local portable environment directory (`<app_root>\env`).
+pub fn local_env_dir() -> Option<PathBuf> {
+    Some(app_root_dir()?.join("env"))
+}
+
+/// Resolves the local portable binary directory (`<app_root>\env\bin`).
+pub fn local_env_bin_dir() -> Option<PathBuf> {
+    Some(local_env_dir()?.join("bin"))
+}
+
 /// Resolves `%LOCALAPPDATA%\spotify-lite\spotify-lite\data\bin\yt-dlp.exe`.
 pub fn managed_ytdlp_path() -> Result<PathBuf, AppError> {
     let dirs = ProjectDirs::from("io", "spotify-lite", "spotify-lite")
@@ -75,19 +156,120 @@ pub fn default_cache_dir() -> Result<PathBuf, AppError> {
     Ok(dir)
 }
 
-/// Locates `yt-dlp.exe` in the managed app `bin` folder first, then on `PATH`.
-pub fn resolve_ytdlp_binary() -> Option<PathBuf> {
+/// Locates `yt-dlp.exe` outside `<app_root>\env\bin` (`%LOCALAPPDATA%` then `PATH`),
+/// used as a copy source during setup so setup never copies a file onto itself.
+pub fn resolve_external_ytdlp_binary() -> Option<PathBuf> {
     if let Ok(managed) = managed_ytdlp_path()
-        && managed.is_file()
+        && is_plausible_exe(&managed, TOOL_YTDLP)
     {
         return Some(managed);
     }
-    find_on_path("yt-dlp")
+    find_on_path("yt-dlp").filter(|p| is_plausible_exe(p, TOOL_YTDLP))
 }
 
-/// Checks whether `ffmpeg` is available on `PATH` for clean MP3 extraction.
-pub fn resolve_ffmpeg_binary() -> Option<PathBuf> {
-    find_on_path("ffmpeg")
+/// Locates `yt-dlp.exe` with priority `<app_root>\env\bin` -> `%LOCALAPPDATA%` -> `PATH`.
+pub fn resolve_ytdlp_binary() -> Option<PathBuf> {
+    if let Some(local) = local_env_bin_dir().map(|d| d.join(TOOL_YTDLP.file))
+        && is_plausible_exe(&local, TOOL_YTDLP)
+    {
+        return Some(local);
+    }
+    resolve_external_ytdlp_binary()
+}
+
+/// Checks whether `dir` contains valid `ffmpeg.exe` and `ffprobe.exe` binaries.
+pub fn is_valid_ffmpeg_dir(dir: &Path) -> bool {
+    is_plausible_exe(&dir.join(TOOL_FFMPEG.file), TOOL_FFMPEG)
+        && is_plausible_exe(&dir.join(TOOL_FFPROBE.file), TOOL_FFPROBE)
+}
+
+/// Resolves a directory containing both `ffmpeg.exe` and `ffprobe.exe` outside
+/// `<app_root>\env\bin` (`PATH`, `WinGet\Links`, `WinGet\Packages\Gyan.FFmpeg*`).
+pub fn resolve_external_ffmpeg_dir() -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH")
+        && let Some(dir) =
+            std::env::split_paths(&path_var).find(|d| d.is_absolute() && is_valid_ffmpeg_dir(d))
+    {
+        return Some(dir);
+    }
+
+    let winget_root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Microsoft\WinGet");
+    let links = winget_root.join("Links");
+    if is_valid_ffmpeg_dir(&links) {
+        return Some(links);
+    }
+
+    let subdirs = |p: &Path| -> Vec<PathBuf> {
+        fs::read_dir(p)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect()
+    };
+    subdirs(&winget_root.join("Packages"))
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("Gyan.FFmpeg"))
+        })
+        .flat_map(|p| subdirs(&p))
+        .map(|p| p.join("bin"))
+        .filter(|p| is_valid_ffmpeg_dir(p))
+        .max_by_key(|p| {
+            fs::metadata(p.join("ffmpeg.exe"))
+                .and_then(|m| m.modified())
+                .ok()
+        })
+}
+
+/// Resolves a directory containing both `ffmpeg.exe` and `ffprobe.exe`,
+/// prioritizing `<app_root>\env\bin` before `PATH` and WinGet.
+pub fn resolve_ffmpeg_dir() -> Option<PathBuf> {
+    if let Some(local) = local_env_bin_dir()
+        && is_valid_ffmpeg_dir(&local)
+    {
+        return Some(local);
+    }
+    resolve_external_ffmpeg_dir()
+}
+
+/// Resolves `deno.exe` outside `<app_root>\env\bin` (`PATH` and WinGet).
+pub fn resolve_external_deno_binary() -> Option<PathBuf> {
+    if let Some(found) = find_on_path("deno").filter(|p| is_plausible_exe(p, TOOL_DENO)) {
+        return Some(found);
+    }
+
+    let winget_root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Microsoft\WinGet");
+    let link_exe = winget_root.join("Links").join("deno.exe");
+    if is_plausible_exe(&link_exe, TOOL_DENO) {
+        return Some(link_exe);
+    }
+
+    let pkg_root = winget_root.join("Packages");
+    fs::read_dir(pkg_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("DenoLand.Deno"))
+        })
+        .map(|p| p.join("deno.exe"))
+        .find(|exe| is_plausible_exe(exe, TOOL_DENO))
+}
+
+/// Resolves `deno.exe` with priority `<app_root>\env\bin` -> `PATH` -> WinGet.
+pub fn resolve_deno_binary() -> Option<PathBuf> {
+    if let Some(local) = local_env_bin_dir().map(|d| d.join(TOOL_DENO.file))
+        && is_plausible_exe(&local, TOOL_DENO)
+    {
+        return Some(local);
+    }
+    resolve_external_deno_binary()
 }
 
 fn find_on_path(base_name: &str) -> Option<PathBuf> {
@@ -118,10 +300,10 @@ pub fn validate_https_url(raw: &str) -> Result<Url, AppError> {
     Ok(parsed)
 }
 
-/// Downloads official `yt-dlp.exe` over HTTPS into `%LOCALAPPDATA%\spotify-lite\...\bin\`.
-pub async fn download_ytdlp() -> Result<PathBuf, AppError> {
+/// Downloads official `yt-dlp.exe` over HTTPS atomically into `dest`,
+/// verifying PE `MZ` magic and minimum size before replacing the target file.
+pub async fn download_ytdlp_to(dest: &Path) -> Result<PathBuf, AppError> {
     let url = validate_https_url(YTDLP_WINDOWS_URL)?;
-    let dest = managed_ytdlp_path()?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| AppError::io("creating bin directory for yt-dlp", e))?;
@@ -147,8 +329,10 @@ pub async fn download_ytdlp() -> Result<PathBuf, AppError> {
         .bytes()
         .await
         .map_err(|e| AppError::Network(e.to_string()))?;
-    if bytes.len() < 100_000 {
-        return Err(AppError::Network("downloaded yt-dlp.exe looks corrupted".into()));
+    if bytes.len() < TOOL_YTDLP.min_len as usize || !bytes.starts_with(b"MZ") {
+        return Err(AppError::Network(
+            "downloaded yt-dlp.exe looks corrupted".into(),
+        ));
     }
 
     let tmp = dest.with_extension("exe.tmp");
@@ -157,14 +341,27 @@ pub async fn download_ytdlp() -> Result<PathBuf, AppError> {
         return Err(AppError::io("writing temporary yt-dlp.exe", err));
     }
     if dest.exists() {
-        let _ = fs::remove_file(&dest);
+        let _ = fs::remove_file(dest);
     }
-    fs::rename(&tmp, &dest).map_err(|e| {
+    fs::rename(&tmp, dest).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         AppError::io("finalizing yt-dlp.exe", e)
     })?;
 
-    Ok(dest)
+    Ok(dest.to_path_buf())
+}
+
+/// Downloads official `yt-dlp.exe` into `<app_root>\env\bin\yt-dlp.exe` when
+/// writable, falling back to `%LOCALAPPDATA%\spotify-lite\...\bin\yt-dlp.exe`.
+pub async fn download_ytdlp() -> Result<PathBuf, AppError> {
+    if let Some(local_bin) = local_env_bin_dir() {
+        let local_dest = local_bin.join(TOOL_YTDLP.file);
+        if let Ok(path) = download_ytdlp_to(&local_dest).await {
+            return Ok(path);
+        }
+    }
+    let fallback = managed_ytdlp_path()?;
+    download_ytdlp_to(&fallback).await
 }
 
 /// Parses newline-delimited JSON output from `yt-dlp --dump-json --flat-playlist`.
@@ -236,9 +433,12 @@ pub async fn search_tracks(query: &str, limit: usize) -> Result<Vec<Track>, AppE
         "--flat-playlist",
         "--no-warnings",
         "--skip-download",
-        "--",
-        &search_arg,
     ]);
+    if let Some(deno) = resolve_deno_binary() {
+        cmd.arg("--js-runtimes")
+            .arg(format!("deno:{}", deno.display()));
+    }
+    cmd.args(["--", &search_arg]);
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -295,7 +495,7 @@ async fn run_ytdlp_download(
     validated_url: &Url,
     staging_dir: &Path,
     safe_id: &str,
-    extract_mp3: bool,
+    ffmpeg_dir: Option<&Path>,
 ) -> Result<PathBuf, AppError> {
     let out_template = staging_dir.join(format!("{safe_id}.%(ext)s"));
     let out_str = out_template.to_string_lossy().into_owned();
@@ -303,7 +503,7 @@ async fn run_ytdlp_download(
     let mut cmd = tokio::process::Command::new(ytdlp);
     // Terminate yt-dlp immediately if the user switches tracks and aborts this task.
     cmd.kill_on_drop(true);
-    if extract_mp3 {
+    if let Some(ff_dir) = ffmpeg_dir {
         // Extracting to standard MP3 via ffmpeg guarantees reliable
         // symphonia decoding + instant seeking in rodio.
         cmd.args([
@@ -317,11 +517,9 @@ async fn run_ytdlp_download(
             "--no-playlist",
             "--no-warnings",
             "--no-part",
-            "-o",
-            &out_str,
-            "--",
-            validated_url.as_str(),
-        ]);
+            "--ffmpeg-location",
+        ])
+        .arg(ff_dir);
     } else {
         cmd.args([
             "-f",
@@ -329,12 +527,13 @@ async fn run_ytdlp_download(
             "--no-playlist",
             "--no-warnings",
             "--no-part",
-            "-o",
-            &out_str,
-            "--",
-            validated_url.as_str(),
         ]);
     }
+    if let Some(deno) = resolve_deno_binary() {
+        cmd.arg("--js-runtimes")
+            .arg(format!("deno:{}", deno.display()));
+    }
+    cmd.args(["-o", &out_str, "--", validated_url.as_str()]);
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -388,7 +587,7 @@ async fn download_and_stage_track(
     cache_dir: &Path,
     safe_id: &str,
     expected_duration_secs: u64,
-    extract_mp3: bool,
+    ffmpeg_dir: Option<&Path>,
 ) -> Result<PathBuf, AppError> {
     let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
     let staging_dir = cache_dir.join(format!(".tmp_{safe_id}_{}_{seq}", std::process::id()));
@@ -397,7 +596,7 @@ async fn download_and_stage_track(
     let _guard = TempDirGuard(staging_dir.clone());
 
     let staged =
-        run_ytdlp_download(ytdlp, validated_url, &staging_dir, safe_id, extract_mp3).await?;
+        run_ytdlp_download(ytdlp, validated_url, &staging_dir, safe_id, ffmpeg_dir).await?;
     if !is_valid_cached_audio(&staged, expected_duration_secs) {
         return Err(AppError::Provider(
             "File âm thanh tải về bị lỗi hoặc không đầy đủ".into(),
@@ -429,16 +628,16 @@ pub async fn ensure_track_audio_cached(track: &Track) -> Result<PathBuf, AppErro
 
     let ytdlp = resolve_ytdlp_binary().ok_or(AppError::MissingYtDlp)?;
     let validated_url = validate_https_url(&track.source_url)?;
-    let has_ffmpeg = resolve_ffmpeg_binary().is_some();
+    let ffmpeg_dir = resolve_ffmpeg_dir();
 
-    let cached_path = if has_ffmpeg {
+    let cached_path = if let Some(ff_dir) = ffmpeg_dir.as_deref() {
         match download_and_stage_track(
             &ytdlp,
             &validated_url,
             &cache_dir,
             safe_id,
             track.duration_secs,
-            true,
+            Some(ff_dir),
         )
         .await
         {
@@ -451,7 +650,7 @@ pub async fn ensure_track_audio_cached(track: &Track) -> Result<PathBuf, AppErro
                     &cache_dir,
                     safe_id,
                     track.duration_secs,
-                    false,
+                    None,
                 )
                 .await?
             }
@@ -463,7 +662,7 @@ pub async fn ensure_track_audio_cached(track: &Track) -> Result<PathBuf, AppErro
             &cache_dir,
             safe_id,
             track.duration_secs,
-            false,
+            None,
         )
         .await?
     };

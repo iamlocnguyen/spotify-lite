@@ -101,24 +101,31 @@ impl TrayHandle {
     }
 }
 
-/// Generates a crisp 32×32 RGBA Spotify-green circle icon with 3 white soundwave
-/// arcs so the binary needs no external `.ico` asset when cloned.
-pub fn build_spotify_green_rgba() -> (Vec<u8>, u32, u32) {
-    const SIZE: u32 = 32;
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-    let center = 15.5_f32;
-    let radius = 14.5_f32;
+/// Generates a crisp `size × size` RGBA Spotify-green circle icon with 3 dark
+/// soundwave arcs and anti-aliased edge so both System Tray (32×32) and Desktop
+/// `.ico` (16/32/48/256) need no external icon asset when cloned.
+pub fn build_spotify_green_rgba_sized(size: u32) -> (Vec<u8>, u32, u32) {
+    let size = size.clamp(16, 256);
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let center = (size as f32 - 1.0) * 0.5;
+    let radius = size as f32 * 0.453_125;
 
-    for y in 0..SIZE {
-        for x in 0..SIZE {
+    for y in 0..size {
+        for x in 0..size {
             let dx = x as f32 - center;
             let dy = y as f32 - center;
             let dist = (dx * dx + dy * dy).sqrt();
-            if dist > radius {
+            if dist > radius + 0.75 {
+                continue;
+            }
+            // Smooth 1.5 px anti-aliasing ramp on outer circle boundary.
+            let alpha_f = ((radius + 0.75 - dist) / 1.5).clamp(0.0, 1.0);
+            let alpha = (alpha_f * 255.0).round() as u8;
+            if alpha == 0 {
                 continue;
             }
 
-            // Three curved white soundwave bars inside the Spotify green disc
+            // Three curved soundwave bars inside the Spotify green disc
             let norm_x = dx / radius;
             let wave_curve = -0.14 * norm_x * norm_x;
             let is_bar = norm_x.abs() < 0.56
@@ -126,21 +133,26 @@ pub fn build_spotify_green_rgba() -> (Vec<u8>, u32, u32) {
                     || (dy / radius - (0.02 - wave_curve)).abs() < 0.075
                     || (dy / radius - (0.30 - wave_curve)).abs() < 0.065);
 
-            let idx = ((y * SIZE + x) * 4) as usize;
+            let idx = ((y * size + x) * 4) as usize;
             if is_bar {
                 rgba[idx] = 16;
                 rgba[idx + 1] = 18;
                 rgba[idx + 2] = 20;
-                rgba[idx + 3] = 255;
+                rgba[idx + 3] = alpha;
             } else {
                 // Spotify green #1DB954
                 rgba[idx] = 29;
                 rgba[idx + 1] = 185;
                 rgba[idx + 2] = 84;
-                rgba[idx + 3] = 255;
+                rgba[idx + 3] = alpha;
             }
         }
     }
 
-    (rgba, SIZE, SIZE)
+    (rgba, size, size)
+}
+
+/// Generates a crisp 32×32 RGBA Spotify-green circle icon for the System Tray.
+pub fn build_spotify_green_rgba() -> (Vec<u8>, u32, u32) {
+    build_spotify_green_rgba_sized(32)
 }

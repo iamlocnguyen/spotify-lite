@@ -12,6 +12,7 @@ mod domain;
 mod error;
 mod library;
 mod provider;
+mod setup;
 mod tray;
 
 use std::fs;
@@ -68,11 +69,38 @@ fn main() -> ExitCode {
         };
     }
 
+    if args.iter().any(|a| a == "--setup") {
+        return match run_cli_setup() {
+            Ok(summary) => {
+                println!("[SETUP] {summary}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("[SETUP] FAILED: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     if let Err(err) = app::run_gui() {
         eprintln!("GUI error: {err}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// Executes the 1-click setup flow from the CLI (`--setup`) for headless
+/// installation or end-to-end verification.
+fn run_cli_setup() -> Result<String, AppError> {
+    let rt = tokio::runtime::Runtime::new()
+        .map_err(|e| AppError::io("init tokio runtime", e))?;
+    let report = rt.block_on(setup::run_one_click_setup());
+    let summary = report.summary_text();
+    if report.is_core_ok() {
+        Ok(summary)
+    } else {
+        Err(AppError::Provider(summary))
+    }
 }
 
 /// Runs a real end-to-end verification: searches a real song via `yt-dlp`,
@@ -211,6 +239,45 @@ fn run_self_check_inner(tmp: &Path) -> Result<(), AppError> {
     assert_eq!(h, 32);
     assert_eq!(rgba.len(), 32 * 32 * 4);
     println!("[OK] System Tray 32x32 RGBA icon generation (REQ-504)");
+
+    // Pure-Rust ICO encoder validation (S1, S2, REQ-505)
+    assert!(setup::encode_ico(&[]).is_none());
+    assert!(setup::encode_ico(&[(vec![0u8; 4], 0, 1)]).is_none());
+    assert!(setup::encode_ico(&[(vec![0u8; 4], 257, 1)]).is_none());
+    assert!(setup::encode_ico(&[(vec![0u8; 10], 32, 32)]).is_none());
+    let ico_32 = setup::encode_ico(&[(rgba, w, h)]).expect("32x32 ICO must encode");
+    assert_eq!(ico_32.len(), 4286);
+    assert_eq!(&ico_32[0..6], &[0, 0, 1, 0, 1, 0]);
+    assert!(setup::desktop_shortcut_path().is_ok());
+
+    // Portable env root resolution, PE plausibility & safe atomic staging (S1, S2, S9, S10, REQ-505)
+    let standalone_exe = tmp.join("standalone").join("spotify-lite.exe");
+    assert_eq!(
+        provider::app_root_from_exe(&standalone_exe),
+        tmp.join("standalone")
+    );
+    let fake_target_exe = tmp
+        .join("not_our_repo")
+        .join("target")
+        .join("release")
+        .join("spotify-lite.exe");
+    assert_eq!(
+        provider::app_root_from_exe(&fake_target_exe),
+        tmp.join("not_our_repo").join("target").join("release")
+    );
+    let bad_bin = tmp.join("bad_ytdlp.exe");
+    fs::write(&bad_bin, vec![0x00u8; 6_000_000]).map_err(|e| AppError::io("write bad bin", e))?;
+    assert!(!provider::is_plausible_exe(&bad_bin, provider::TOOL_YTDLP));
+    let stage_bin = tmp.join("env_bin");
+    fs::create_dir_all(&stage_bin).map_err(|e| AppError::io("mkdir stage_bin", e))?;
+    let existing = stage_bin.join(provider::TOOL_YTDLP.file);
+    fs::write(&existing, b"keep-existing").map_err(|e| AppError::io("write existing", e))?;
+    assert!(setup::install_group_blocking(&stage_bin, &[(bad_bin, provider::TOOL_YTDLP)]).is_err());
+    assert_eq!(
+        fs::read(&existing).map_err(|e| AppError::io("read existing", e))?,
+        b"keep-existing"
+    );
+    println!("[OK] Multi-size ICO, portable env root & verified atomic staging (S1, S2, S9, S10, REQ-505)");
 
     Ok(())
 }
