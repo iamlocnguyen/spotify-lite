@@ -2,6 +2,9 @@
 //!
 //! Defaults `ICED_BACKEND=tiny-skia` automatically when unset so launching
 //! `spotify-lite.exe` directly stays ultra-lightweight (~25 MB RAM).
+//! Uses the Windows GUI subsystem in release builds so no terminal window opens.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
 mod audio;

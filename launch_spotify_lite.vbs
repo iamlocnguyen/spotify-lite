@@ -7,9 +7,9 @@ releaseExe = baseDir & "\target\release\spotify-lite.exe"
 debugExe = baseDir & "\target\debug\spotify-lite.exe"
 
 If fso.FileExists(releaseExe) Then
-    shell.Run """" & releaseExe & """", 1, False
+    shell.Run """" & releaseExe & """", 0, False
 ElseIf fso.FileExists(debugExe) Then
-    shell.Run """" & debugExe & """", 1, False
+    shell.Run """" & debugExe & """", 0, False
 Else
     MsgBox "Spotify Lite binary not found. Run 'cargo build --release' in " & baseDir, vbExclamation, "Spotify Lite"
 End If
