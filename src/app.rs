@@ -64,6 +64,7 @@ pub struct PlayerApp {
     status_text: String,
     status_error: bool,
     play_gen: u64,
+    download_abort: Option<iced::task::Handle>,
     audio: AudioHandle,
     tray: Option<TrayHandle>,
     window_id: Option<window::Id>,
@@ -127,6 +128,7 @@ impl PlayerApp {
                 status_text,
                 status_error: false,
                 play_gen: 0,
+                download_abort: None,
                 audio: AudioHandle::spawn(),
                 tray,
                 window_id: None,
@@ -148,9 +150,15 @@ impl PlayerApp {
         }
     }
 
+    /// Starts loading and playing `track`, stopping any active audio immediately
+    /// and aborting any superseded in-flight download task.
     fn start_track(&mut self, track: Track) -> Task<AppMsg> {
         self.play_gen = self.play_gen.wrapping_add(1);
         let gen_id = self.play_gen;
+        // Stop old audio immediately so it cannot keep playing or emit stale state while loading.
+        self.audio.send(AudioCmd::Stop { gen_id });
+        // Drop previous abort-on-drop handle to cancel any abandoned yt-dlp download.
+        self.download_abort = None;
         self.loading_track = true;
         self.is_playing = false;
         self.position_secs = 0;
@@ -160,7 +168,7 @@ impl PlayerApp {
         self.library.record_recent(&track);
         self.save_lib();
 
-        Task::perform(
+        let (task, handle) = Task::perform(
             async move {
                 let res = provider::ensure_track_audio_cached(&track)
                     .await
@@ -169,6 +177,9 @@ impl PlayerApp {
             },
             |(g, t, r)| AppMsg::AudioReady(g, t, r),
         )
+        .abortable();
+        self.download_abort = Some(handle.abort_on_drop());
+        task
     }
 
     fn update(&mut self, msg: AppMsg) -> Task<AppMsg> {
@@ -230,12 +241,15 @@ impl PlayerApp {
                 if gen_id != self.play_gen {
                     return Task::none();
                 }
+                // Only clear the abort handle for the active generation so we never cancel a newer download.
+                self.download_abort = None;
                 self.loading_track = false;
                 match res {
                     Ok(path) => {
                         self.status_error = false;
                         self.status_text = format!("Đang phát: {} — {}", track.title, track.artist);
                         self.audio.send(AudioCmd::LoadAndPlay {
+                            gen_id,
                             path,
                             duration_secs: track.duration_secs,
                         });
@@ -249,7 +263,9 @@ impl PlayerApp {
                 Task::none()
             }
             AppMsg::TogglePause => {
-                self.audio.send(AudioCmd::TogglePause);
+                if !self.loading_track {
+                    self.audio.send(AudioCmd::TogglePause);
+                }
                 Task::none()
             }
             AppMsg::NextTrack => {
@@ -271,6 +287,9 @@ impl PlayerApp {
                 }
             }
             AppMsg::SeekTo(secs) => {
+                if self.loading_track {
+                    return Task::none();
+                }
                 let target = secs.max(0.0).round() as u64;
                 self.position_secs = target;
                 self.audio.send(AudioCmd::Seek(Duration::from_secs(target)));
@@ -325,6 +344,7 @@ impl PlayerApp {
                     // Hide window to System Tray so music keeps playing in the background.
                     window::set_mode(id, window::Mode::Hidden)
                 } else {
+                    self.download_abort = None;
                     self.audio.shutdown();
                     iced::exit()
                 }
@@ -352,7 +372,9 @@ impl PlayerApp {
                                 }
                             }
                             TrayAction::TogglePause => {
-                                self.audio.send(AudioCmd::TogglePause);
+                                if !self.loading_track {
+                                    self.audio.send(AudioCmd::TogglePause);
+                                }
                             }
                             TrayAction::NextTrack => {
                                 if let Some(next) = self.queue.next_track() {
@@ -360,6 +382,7 @@ impl PlayerApp {
                                 }
                             }
                             TrayAction::Quit => {
+                                self.download_abort = None;
                                 self.audio.shutdown();
                                 self.tray = None;
                                 return iced::exit();
@@ -370,11 +393,16 @@ impl PlayerApp {
 
                 let mut advance = false;
                 for ev in self.audio.drain_events() {
+                    // Ignore any queued events belonging to an older track generation.
+                    if ev.gen_id() != self.play_gen {
+                        continue;
+                    }
                     match ev {
                         AudioEvent::StateChanged {
                             is_playing,
                             position_secs,
                             duration_secs,
+                            ..
                         } => {
                             self.is_playing = is_playing;
                             self.position_secs = position_secs;
@@ -382,14 +410,14 @@ impl PlayerApp {
                                 self.duration_secs = duration_secs;
                             }
                         }
-                        AudioEvent::TrackEnded => {
+                        AudioEvent::TrackEnded { .. } => {
                             self.is_playing = false;
                             advance = true;
                         }
-                        AudioEvent::Error(err) => {
+                        AudioEvent::Error { message, .. } => {
                             self.is_playing = false;
                             self.status_error = true;
-                            self.status_text = err;
+                            self.status_text = message;
                         }
                     }
                 }

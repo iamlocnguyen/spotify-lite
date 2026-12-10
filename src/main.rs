@@ -150,26 +150,61 @@ fn run_self_check_inner(tmp: &Path) -> Result<(), AppError> {
     assert!(q.set_queue(parsed, 0).is_some());
     assert!(q.next_track().is_none());
 
+    // Corrupt/truncated cache validation (S1, S2, S9)
+    let empty_mp3 = tmp.join("empty.mp3");
+    fs::write(&empty_mp3, b"").map_err(|e| AppError::io("write empty mp3", e))?;
+    assert!(!provider::is_valid_cached_audio(&empty_mp3, 180));
+    let garbage_mp3 = tmp.join("garbage.mp3");
+    fs::write(&garbage_mp3, vec![0x42u8; 24 * 1024])
+        .map_err(|e| AppError::io("write garbage mp3", e))?;
+    assert!(!provider::is_valid_cached_audio(&garbage_mp3, 180));
+    let tiny_mp3 = tmp.join("tiny.mp3");
+    fs::write(&tiny_mp3, vec![0u8; 6822]).map_err(|e| AppError::io("write tiny mp3", e))?;
+    assert!(!provider::is_valid_cached_audio(&tiny_mp3, 301));
+    println!("[OK] Corrupt/truncated cached audio rejection (S1, S2, S9)");
+
+    // Generation wraparound helper (S6, S7)
+    assert!(audio::is_newer_or_equal_gen(2, 1));
+    assert!(audio::is_newer_or_equal_gen(2, 2));
+    assert!(!audio::is_newer_or_equal_gen(1, 2));
+    assert!(audio::is_newer_or_equal_gen(0, u64::MAX));
+
     let mut audio = AudioHandle::spawn();
+    // Idle TogglePause / Seek must be safe no-ops without an open WASAPI stream (S6, S10)
+    audio.send(AudioCmd::TogglePause);
+    audio.send(AudioCmd::Seek(std::time::Duration::from_secs(5)));
+    // Stop at gen 2, then send stale LoadAndPlay at gen 1 (must be ignored), then valid gen 2 (S6, S7)
+    audio.send(AudioCmd::Stop { gen_id: 2 });
     audio.send(AudioCmd::LoadAndPlay {
+        gen_id: 1,
+        path: tmp.join("stale_missing.mp3"),
+        duration_secs: 10,
+    });
+    audio.send(AudioCmd::LoadAndPlay {
+        gen_id: 2,
         path: tmp.join("missing.mp3"),
         duration_secs: 10,
     });
-    let mut saw_err = false;
+    let mut saw_gen2_err = false;
+    let mut saw_stale_gen1 = false;
     for _ in 0..40 {
-        if audio
-            .drain_events()
-            .iter()
-            .any(|e| matches!(e, audio::AudioEvent::Error(_)))
-        {
-            saw_err = true;
+        for ev in audio.drain_events() {
+            if ev.gen_id() == 1 {
+                saw_stale_gen1 = true;
+            }
+            if matches!(ev, audio::AudioEvent::Error { gen_id: 2, .. }) {
+                saw_gen2_err = true;
+            }
+        }
+        if saw_gen2_err {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(saw_err, "missing audio file must emit AudioEvent::Error");
+    assert!(!saw_stale_gen1, "stale gen 1 command must be ignored");
+    assert!(saw_gen2_err, "missing audio file must emit AudioEvent::Error for gen 2");
     audio.shutdown();
-    println!("[OK] Audio worker error handling & clean WASAPI shutdown (S6, S9, S10)");
+    println!("[OK] Audio worker gen_id guard, Stop & clean WASAPI shutdown (S6, S7, S9, S10)");
 
     let (rgba, w, h) = tray::build_spotify_green_rgba();
     assert_eq!(w, 32);

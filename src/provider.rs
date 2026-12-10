@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use directories::ProjectDirs;
@@ -21,6 +22,26 @@ pub const YTDLP_WINDOWS_URL: &str =
 
 /// Maximum cached audio files retained in `%LOCALAPPDATA%\spotify-lite\...\cache`.
 const MAX_CACHED_FILES: usize = 20;
+
+/// Monotonic counter used to isolate concurrent temporary download directories.
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard that removes a temporary staging directory on every exit path.
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.0) {
+            // If a child ffmpeg process briefly holds a handle after abort on Windows,
+            // leave cleanup to prune_cache_dir() rather than blocking Drop.
+            tracing::debug!(
+                path = %self.0.display(),
+                error = %err,
+                "Deferred staging directory cleanup"
+            );
+        }
+    }
+}
 
 /// Windows creation flag so `yt-dlp` never flashes a console window.
 #[cfg(windows)]
@@ -238,27 +259,52 @@ pub async fn search_tracks(query: &str, limit: usize) -> Result<Vec<Track>, AppE
     Ok(parse_ytdlp_lines(&output.stdout))
 }
 
-/// Downloads and caches `track` locally as a `rodio`-compatible `.mp3` (when
-/// `ffmpeg` is present) or `.m4a` file, pruning old files beyond [`MAX_CACHED_FILES`].
-pub async fn ensure_track_audio_cached(track: &Track) -> Result<PathBuf, AppError> {
-    let safe_id = validate_track_id(&track.id)?;
-    let cache_dir = default_cache_dir()?;
-
-    for ext in ["mp3", "m4a", "ogg"] {
-        let candidate = cache_dir.join(format!("{safe_id}.{ext}"));
-        if candidate.is_file() && fs::metadata(&candidate).is_ok_and(|m| m.len() > 1024) {
-            return Ok(candidate);
-        }
+/// Validates that a cached audio file is non-trivial, decodable by `rodio`,
+/// and not severely truncated relative to `expected_duration_secs`.
+///
+/// Rejects partial/corrupt files (e.g., a 6.8 KB / 0.18s MP3 from an interrupted
+/// or failed `ffmpeg` conversion) while still allowing legitimate short clips.
+pub fn is_valid_cached_audio(path: &Path, expected_duration_secs: u64) -> bool {
+    let min_bytes = if expected_duration_secs >= 10 {
+        16 * 1024
+    } else {
+        1024
+    };
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < min_bytes {
+        return false;
     }
+    let Ok((_channels, _sample_rate, decoded_secs)) = crate::audio::inspect_audio_file(path) else {
+        return false;
+    };
+    // Guard against truncated ffmpeg conversions (e.g. 0.18s output for a 5-minute track).
+    if expected_duration_secs >= 30 && decoded_secs > 0 && decoded_secs < 5 {
+        return false;
+    }
+    true
+}
 
-    let ytdlp = resolve_ytdlp_binary().ok_or(AppError::MissingYtDlp)?;
-    let validated_url = validate_https_url(&track.source_url)?;
-    let out_template = cache_dir.join(format!("{safe_id}.%(ext)s"));
+/// Runs `yt-dlp` into an isolated staging directory and returns the produced audio file.
+///
+/// When `extract_mp3` is `true`, uses `ffmpeg` to extract a standard `.mp3` for
+/// reliable seeking; otherwise downloads the native `.m4a`/audio container directly.
+async fn run_ytdlp_download(
+    ytdlp: &Path,
+    validated_url: &Url,
+    staging_dir: &Path,
+    safe_id: &str,
+    extract_mp3: bool,
+) -> Result<PathBuf, AppError> {
+    let out_template = staging_dir.join(format!("{safe_id}.%(ext)s"));
     let out_str = out_template.to_string_lossy().into_owned();
 
-    let mut cmd = tokio::process::Command::new(&ytdlp);
-    if resolve_ffmpeg_binary().is_some() {
-        // Extracting to standard MP3 via ffmpeg guarantees 100% reliable
+    let mut cmd = tokio::process::Command::new(ytdlp);
+    // Terminate yt-dlp immediately if the user switches tracks and aborts this task.
+    cmd.kill_on_drop(true);
+    if extract_mp3 {
+        // Extracting to standard MP3 via ffmpeg guarantees reliable
         // symphonia decoding + instant seeking in rodio.
         cmd.args([
             "-f",
@@ -306,10 +352,8 @@ pub async fn ensure_track_audio_cached(track: &Track) -> Result<PathBuf, AppErro
         ));
     }
 
-    prune_cache_dir(&cache_dir, MAX_CACHED_FILES);
-
     for ext in ["mp3", "m4a", "ogg"] {
-        let candidate = cache_dir.join(format!("{safe_id}.{ext}"));
+        let candidate = staging_dir.join(format!("{safe_id}.{ext}"));
         if candidate.is_file() {
             return Ok(candidate);
         }
@@ -320,21 +364,147 @@ pub async fn ensure_track_audio_cached(track: &Track) -> Result<PathBuf, AppErro
     ))
 }
 
-/// Removes the oldest cached audio files when `cache_dir` exceeds `max_files`.
+/// Atomically moves a validated staged audio file into `cache_dir`, replacing
+/// any stale file with the same name on Windows.
+fn promote_staged_audio(staged: &Path, cache_dir: &Path, safe_id: &str) -> Result<PathBuf, AppError> {
+    let ext = staged
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mp3");
+    let dest = cache_dir.join(format!("{safe_id}.{ext}"));
+    if dest.exists() {
+        let _ = fs::remove_file(&dest);
+    }
+    fs::rename(staged, &dest)
+        .map_err(|e| AppError::io(format!("moving cached audio to '{}'", dest.display()), e))?;
+    Ok(dest)
+}
+
+/// Downloads a track into an isolated temporary directory, verifies it is
+/// decodable and non-truncated, and atomically promotes it into `cache_dir`.
+async fn download_and_stage_track(
+    ytdlp: &Path,
+    validated_url: &Url,
+    cache_dir: &Path,
+    safe_id: &str,
+    expected_duration_secs: u64,
+    extract_mp3: bool,
+) -> Result<PathBuf, AppError> {
+    let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let staging_dir = cache_dir.join(format!(".tmp_{safe_id}_{}_{seq}", std::process::id()));
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| AppError::io("creating audio staging dir", e))?;
+    let _guard = TempDirGuard(staging_dir.clone());
+
+    let staged =
+        run_ytdlp_download(ytdlp, validated_url, &staging_dir, safe_id, extract_mp3).await?;
+    if !is_valid_cached_audio(&staged, expected_duration_secs) {
+        return Err(AppError::Provider(
+            "File âm thanh tải về bị lỗi hoặc không đầy đủ".into(),
+        ));
+    }
+    promote_staged_audio(&staged, cache_dir, safe_id)
+}
+
+/// Downloads and caches `track` locally as a `rodio`-compatible `.mp3` (when
+/// `ffmpeg` is present) or `.m4a` file, pruning old files beyond [`MAX_CACHED_FILES`].
+///
+/// Downloads are staged in a per-call temp directory and verified decodable
+/// before moving into `cache_dir`, so interrupted or corrupt conversions never
+/// poison the cache. Corrupt existing cache entries are evicted automatically.
+pub async fn ensure_track_audio_cached(track: &Track) -> Result<PathBuf, AppError> {
+    let safe_id = validate_track_id(&track.id)?;
+    let cache_dir = default_cache_dir()?;
+
+    for ext in ["mp3", "m4a", "ogg"] {
+        let candidate = cache_dir.join(format!("{safe_id}.{ext}"));
+        if candidate.is_file() {
+            if is_valid_cached_audio(&candidate, track.duration_secs) {
+                return Ok(candidate);
+            }
+            // Evict corrupt/truncated partial file so the track re-downloads cleanly.
+            let _ = fs::remove_file(&candidate);
+        }
+    }
+
+    let ytdlp = resolve_ytdlp_binary().ok_or(AppError::MissingYtDlp)?;
+    let validated_url = validate_https_url(&track.source_url)?;
+    let has_ffmpeg = resolve_ffmpeg_binary().is_some();
+
+    let cached_path = if has_ffmpeg {
+        match download_and_stage_track(
+            &ytdlp,
+            &validated_url,
+            &cache_dir,
+            safe_id,
+            track.duration_secs,
+            true,
+        )
+        .await
+        {
+            Ok(path) => path,
+            // Some malformed AAC streams fail ffmpeg MP3 conversion; fall back to native M4A.
+            Err(_) => {
+                download_and_stage_track(
+                    &ytdlp,
+                    &validated_url,
+                    &cache_dir,
+                    safe_id,
+                    track.duration_secs,
+                    false,
+                )
+                .await?
+            }
+        }
+    } else {
+        download_and_stage_track(
+            &ytdlp,
+            &validated_url,
+            &cache_dir,
+            safe_id,
+            track.duration_secs,
+            false,
+        )
+        .await?
+    };
+
+    prune_cache_dir(&cache_dir, MAX_CACHED_FILES);
+    Ok(cached_path)
+}
+
+/// Removes the oldest cached audio files when `cache_dir` exceeds `max_files`,
+/// and cleans up any stale `.tmp_*` staging directories older than 10 minutes.
 pub fn prune_cache_dir(cache_dir: &Path, max_files: usize) {
     let Ok(entries) = fs::read_dir(cache_dir) else {
         return;
     };
-    let mut files: Vec<(PathBuf, SystemTime)> = entries
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            let meta = e.metadata().ok()?;
-            if !meta.is_file() {
-                return None;
+    let now = SystemTime::now();
+    let mut files: Vec<(PathBuf, SystemTime)> = Vec::new();
+
+    for entry in entries.filter_map(Result::ok) {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let path = entry.path();
+        if meta.is_dir() {
+            let is_tmp = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(".tmp_"));
+            let is_stale = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age > Duration::from_secs(600));
+            if is_tmp && is_stale {
+                let _ = fs::remove_dir_all(&path);
             }
-            Some((e.path(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)))
-        })
-        .collect();
+            continue;
+        }
+        if meta.is_file() {
+            files.push((path, meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
+        }
+    }
 
     if files.len() <= max_files {
         return;

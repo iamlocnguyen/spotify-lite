@@ -15,38 +15,80 @@ use crate::error::AppError;
 /// Commands sent from the UI to the background `rodio` audio thread.
 #[derive(Debug)]
 pub enum AudioCmd {
-    LoadAndPlay { path: PathBuf, duration_secs: u64 },
+    LoadAndPlay {
+        gen_id: u64,
+        path: PathBuf,
+        duration_secs: u64,
+    },
+    /// Stops current playback and releases WASAPI for any generation `<= gen_id`.
+    Stop { gen_id: u64 },
     TogglePause,
     Seek(Duration),
     SetVolume(f32),
     Shutdown,
 }
 
-/// Events emitted by the audio worker back to the UI.
+/// Events emitted by the audio worker back to the UI, tagged with the track's
+/// generation ID so stale events from previous tracks can never overwrite UI state.
 #[derive(Debug, Clone)]
 pub enum AudioEvent {
     StateChanged {
+        gen_id: u64,
         is_playing: bool,
         position_secs: u64,
         duration_secs: u64,
     },
-    TrackEnded,
-    Error(String),
+    TrackEnded {
+        gen_id: u64,
+    },
+    Error {
+        gen_id: u64,
+        message: String,
+    },
 }
 
-/// Verifies that `path` can be decoded by `rodio`/`symphonia` and returns its
-/// `(channels, sample_rate)` without playing audio — used by `--live-audio-check`.
-pub fn verify_audio_decodable(path: &Path) -> Result<(u16, u32), AppError> {
+impl AudioEvent {
+    /// Returns the playback generation ID associated with this audio event.
+    pub fn gen_id(&self) -> u64 {
+        match self {
+            Self::StateChanged { gen_id, .. }
+            | Self::TrackEnded { gen_id }
+            | Self::Error { gen_id, .. } => *gen_id,
+        }
+    }
+}
+
+/// Returns `true` if `candidate` is newer than or equal to `current` under
+/// `u64::wrapping_add` semantics.
+pub fn is_newer_or_equal_gen(candidate: u64, current: u64) -> bool {
+    candidate.wrapping_sub(current) < (1_u64 << 63)
+}
+
+/// Inspects an audio file using `rodio`/`symphonia` without playing audio,
+/// returning `(channels, sample_rate, detected_duration_secs)`.
+///
+/// # Errors
+/// Returns [`AppError::Io`] if the file cannot be opened, or [`AppError::Audio`]
+/// if the stream cannot be decoded or produces zero PCM samples.
+pub fn inspect_audio_file(path: &Path) -> Result<(u16, u32, u64), AppError> {
     let file = File::open(path)
         .map_err(|e| AppError::io(format!("opening '{}'", path.display()), e))?;
     let mut decoder = Decoder::new(BufReader::new(file))
         .map_err(|e| AppError::Audio(format!("decoding '{}': {e}", path.display())))?;
     let channels = decoder.channels();
     let sample_rate = decoder.sample_rate();
+    let duration_secs = decoder.total_duration().map(|d| d.as_secs()).unwrap_or(0);
     // Pull at least one decoded PCM sample to confirm real audio data decodes.
     if decoder.next().is_none() {
         return Err(AppError::Audio("decoded stream produced 0 samples".into()));
     }
+    Ok((channels, sample_rate, duration_secs))
+}
+
+/// Verifies that `path` can be decoded by `rodio`/`symphonia` and returns its
+/// `(channels, sample_rate)` without playing audio — used by `--live-audio-check`.
+pub fn verify_audio_decodable(path: &Path) -> Result<(u16, u32), AppError> {
+    let (channels, sample_rate, _) = inspect_audio_file(path)?;
     Ok((channels, sample_rate))
 }
 
@@ -106,47 +148,61 @@ impl Drop for AudioHandle {
     }
 }
 
+/// Runs the dedicated background audio loop.
+///
+/// Opens a fresh `OutputStream::try_default()` on every `LoadAndPlay` and drops
+/// it when idle or on error so Windows default audio device switches (headphones,
+/// Bluetooth, sleep/wake) never leave the player stuck on a dead WASAPI stream.
 fn run_audio_worker(cmd_rx: Receiver<AudioCmd>, event_tx: Sender<AudioEvent>) {
-    let (_stream, stream_handle) = match OutputStream::try_default() {
-        Ok(pair) => pair,
-        Err(err) => {
-            let _ = event_tx.send(AudioEvent::Error(format!(
-                "Không mở được thiết bị loa Windows: {err}"
-            )));
-            for cmd in cmd_rx {
-                if matches!(cmd, AudioCmd::Shutdown) {
-                    break;
-                }
-            }
-            return;
-        }
-    };
-
+    let mut output_stream: Option<(OutputStream, rodio::OutputStreamHandle)> = None;
     let mut sink: Option<Sink> = None;
     let mut volume: f32 = 0.8;
     let mut track_duration_secs: u64 = 0;
     let mut active_track = false;
+    let mut active_gen: u64 = 0;
     let mut last_tick = Instant::now();
 
     loop {
         match cmd_rx.recv_timeout(Duration::from_millis(120)) {
-            Ok(AudioCmd::LoadAndPlay {
-                path,
-                duration_secs,
-            }) => {
+            Ok(AudioCmd::Stop { gen_id }) => {
+                if !is_newer_or_equal_gen(gen_id, active_gen) {
+                    continue;
+                }
+                active_gen = gen_id;
+                active_track = false;
                 if let Some(old) = sink.take() {
                     old.stop();
                 }
-                match load_into_sink(&stream_handle, &path, volume) {
-                    Ok((new_sink, detected_secs)) => {
+                // Drop OutputStream immediately so the old track stops and WASAPI is released.
+                output_stream = None;
+            }
+            Ok(AudioCmd::LoadAndPlay {
+                gen_id,
+                path,
+                duration_secs,
+            }) => {
+                if !is_newer_or_equal_gen(gen_id, active_gen) {
+                    continue;
+                }
+                active_gen = gen_id;
+                // Stop sink before dropping OutputStream so WASAPI releases cleanly.
+                if let Some(old) = sink.take() {
+                    old.stop();
+                }
+                output_stream = None;
+
+                match open_and_play_track(&path, volume) {
+                    Ok((stream, handle, new_sink, detected_secs)) => {
                         track_duration_secs = if duration_secs > 0 {
                             duration_secs
                         } else {
                             detected_secs
                         };
                         active_track = true;
+                        output_stream = Some((stream, handle));
                         sink = Some(new_sink);
                         let _ = event_tx.send(AudioEvent::StateChanged {
+                            gen_id: active_gen,
                             is_playing: true,
                             position_secs: 0,
                             duration_secs: track_duration_secs,
@@ -154,7 +210,10 @@ fn run_audio_worker(cmd_rx: Receiver<AudioCmd>, event_tx: Sender<AudioEvent>) {
                     }
                     Err(err) => {
                         active_track = false;
-                        let _ = event_tx.send(AudioEvent::Error(err.to_string()));
+                        let _ = event_tx.send(AudioEvent::Error {
+                            gen_id: active_gen,
+                            message: err.to_string(),
+                        });
                     }
                 }
             }
@@ -166,6 +225,7 @@ fn run_audio_worker(cmd_rx: Receiver<AudioCmd>, event_tx: Sender<AudioEvent>) {
                         s.pause();
                     }
                     let _ = event_tx.send(AudioEvent::StateChanged {
+                        gen_id: active_gen,
                         is_playing: !s.is_paused(),
                         position_secs: s.get_pos().as_secs(),
                         duration_secs: track_duration_secs,
@@ -180,11 +240,13 @@ fn run_audio_worker(cmd_rx: Receiver<AudioCmd>, event_tx: Sender<AudioEvent>) {
                         target
                     };
                     if let Err(err) = s.try_seek(clamped) {
-                        let _ = event_tx.send(AudioEvent::Error(format!(
-                            "Không tua được bài này: {err:?}"
-                        )));
+                        let _ = event_tx.send(AudioEvent::Error {
+                            gen_id: active_gen,
+                            message: format!("Không tua được bài này: {err:?}"),
+                        });
                     } else {
                         let _ = event_tx.send(AudioEvent::StateChanged {
+                            gen_id: active_gen,
                             is_playing: !s.is_paused(),
                             position_secs: clamped.as_secs(),
                             duration_secs: track_duration_secs,
@@ -202,6 +264,7 @@ fn run_audio_worker(cmd_rx: Receiver<AudioCmd>, event_tx: Sender<AudioEvent>) {
                 if let Some(old) = sink.take() {
                     old.stop();
                 }
+                drop(output_stream.take());
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -209,42 +272,56 @@ fn run_audio_worker(cmd_rx: Receiver<AudioCmd>, event_tx: Sender<AudioEvent>) {
                 if let Some(old) = sink.take() {
                     old.stop();
                 }
+                drop(output_stream.take());
                 break;
             }
         }
 
         if active_track && last_tick.elapsed() >= Duration::from_millis(350) {
             last_tick = Instant::now();
-            if let Some(s) = &sink {
-                if s.empty() {
-                    active_track = false;
-                    let _ = event_tx.send(AudioEvent::TrackEnded);
-                } else {
-                    let _ = event_tx.send(AudioEvent::StateChanged {
-                        is_playing: !s.is_paused(),
-                        position_secs: s.get_pos().as_secs(),
-                        duration_secs: track_duration_secs,
-                    });
+            let track_finished = sink.as_ref().is_some_and(Sink::empty);
+            if track_finished {
+                active_track = false;
+                if let Some(old) = sink.take() {
+                    old.stop();
                 }
+                // Release WASAPI device when playback ends so idle tray app holds no dead stream.
+                output_stream = None;
+                let _ = event_tx.send(AudioEvent::TrackEnded { gen_id: active_gen });
+            } else if let Some(s) = &sink {
+                let _ = event_tx.send(AudioEvent::StateChanged {
+                    gen_id: active_gen,
+                    is_playing: !s.is_paused(),
+                    position_secs: s.get_pos().as_secs(),
+                    duration_secs: track_duration_secs,
+                });
             }
         }
     }
 }
 
-fn load_into_sink(
-    stream_handle: &rodio::OutputStreamHandle,
+/// Opens the current default Windows WASAPI output device, decodes `path`,
+/// and begins playback at `volume`.
+///
+/// # Errors
+/// Returns [`AppError::Io`] if `path` cannot be opened, or [`AppError::Audio`]
+/// if the audio device is unavailable, the file cannot be decoded, or creating
+/// the playback sink fails.
+fn open_and_play_track(
     path: &Path,
     volume: f32,
-) -> Result<(Sink, u64), AppError> {
+) -> Result<(OutputStream, rodio::OutputStreamHandle, Sink, u64), AppError> {
     let file = File::open(path)
         .map_err(|e| AppError::io(format!("mở file '{}'", path.display()), e))?;
     let source = Decoder::new(BufReader::new(file))
         .map_err(|e| AppError::Audio(format!("giải mã '{}': {e}", path.display())))?;
     let detected = source.total_duration().map(|d| d.as_secs()).unwrap_or(0);
-    let sink = Sink::try_new(stream_handle)
+    let (stream, stream_handle) = OutputStream::try_default()
+        .map_err(|e| AppError::Audio(format!("Không mở được thiết bị loa Windows: {e}")))?;
+    let sink = Sink::try_new(&stream_handle)
         .map_err(|e| AppError::Audio(format!("tạo audio sink: {e}")))?;
     sink.set_volume(volume);
     sink.append(source);
     sink.play();
-    Ok((sink, detected))
+    Ok((stream, stream_handle, sink, detected))
 }
