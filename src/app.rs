@@ -13,6 +13,7 @@ use crate::audio::{AudioCmd, AudioEvent, AudioHandle};
 use crate::domain::{ActiveTab, QueueState, Track, clamp_volume, format_duration};
 use crate::library::{self, UserLibrary};
 use crate::provider;
+use crate::tray::{TrayAction, TrayHandle};
 
 const BG_DARK: Color = Color::from_rgb(0.067, 0.071, 0.082);
 const SURFACE: Color = Color::from_rgb(0.102, 0.110, 0.129);
@@ -39,6 +40,8 @@ pub enum AppMsg {
     ToggleLike(Track),
     DownloadYtDlp,
     YtDlpDone(Result<PathBuf, String>),
+    WindowCloseRequested(window::Id),
+    RestoreWindow(Option<window::Id>),
     Tick,
 }
 
@@ -62,6 +65,8 @@ pub struct PlayerApp {
     status_error: bool,
     play_gen: u64,
     audio: AudioHandle,
+    tray: Option<TrayHandle>,
+    window_id: Option<window::Id>,
 }
 
 /// Launches the lightweight native `Spotify Lite` window.
@@ -74,6 +79,7 @@ pub fn run_gui() -> iced::Result {
             size: Size::new(820.0, 620.0),
             min_size: Some(Size::new(640.0, 460.0)),
             position: window::Position::Centered,
+            exit_on_close_request: false,
             ..Default::default()
         })
         .run()
@@ -92,6 +98,14 @@ impl PlayerApp {
             "Gõ tên bài hát hoặc ca sĩ rồi nhấn Enter để nghe ngay (0% quảng cáo).".into()
         } else {
             "Bấm 'Tải yt-dlp' 1 lần để bắt đầu tìm & nghe nhạc miễn phí.".into()
+        };
+
+        let tray = match TrayHandle::new() {
+            Ok(t) => Some(t),
+            Err(err) => {
+                tracing::warn!("System tray unavailable, falling back to normal close: {err}");
+                None
+            }
         };
 
         (
@@ -114,13 +128,18 @@ impl PlayerApp {
                 status_error: false,
                 play_gen: 0,
                 audio: AudioHandle::spawn(),
+                tray,
+                window_id: None,
             },
             Task::none(),
         )
     }
 
     fn subscription(&self) -> Subscription<AppMsg> {
-        time::every(Duration::from_millis(250)).map(|_| AppMsg::Tick)
+        Subscription::batch([
+            time::every(Duration::from_millis(150)).map(|_| AppMsg::Tick),
+            window::close_requests().map(AppMsg::WindowCloseRequested),
+        ])
     }
 
     fn save_lib(&self) {
@@ -300,7 +319,55 @@ impl PlayerApp {
                 }
                 Task::none()
             }
+            AppMsg::WindowCloseRequested(id) => {
+                self.window_id = Some(id);
+                if self.tray.is_some() {
+                    // Hide window to System Tray so music keeps playing in the background.
+                    window::set_mode(id, window::Mode::Hidden)
+                } else {
+                    self.audio.shutdown();
+                    iced::exit()
+                }
+            }
+            AppMsg::RestoreWindow(Some(id)) => {
+                self.window_id = Some(id);
+                Task::batch([
+                    window::set_mode(id, window::Mode::Windowed),
+                    window::gain_focus(id),
+                ])
+            }
+            AppMsg::RestoreWindow(None) => Task::none(),
             AppMsg::Tick => {
+                let mut tasks: Vec<Task<AppMsg>> = Vec::new();
+
+                if let Some(tray) = &self.tray {
+                    for action in tray.poll_actions() {
+                        match action {
+                            TrayAction::ShowWindow => {
+                                if let Some(id) = self.window_id {
+                                    tasks.push(window::set_mode(id, window::Mode::Windowed));
+                                    tasks.push(window::gain_focus(id));
+                                } else {
+                                    tasks.push(window::oldest().map(AppMsg::RestoreWindow));
+                                }
+                            }
+                            TrayAction::TogglePause => {
+                                self.audio.send(AudioCmd::TogglePause);
+                            }
+                            TrayAction::NextTrack => {
+                                if let Some(next) = self.queue.next_track() {
+                                    tasks.push(self.start_track(next));
+                                }
+                            }
+                            TrayAction::Quit => {
+                                self.audio.shutdown();
+                                self.tray = None;
+                                return iced::exit();
+                            }
+                        }
+                    }
+                }
+
                 let mut advance = false;
                 for ev in self.audio.drain_events() {
                     match ev {
@@ -327,9 +394,9 @@ impl PlayerApp {
                     }
                 }
                 if advance && let Some(next) = self.queue.next_track() {
-                    return self.start_track(next);
+                    tasks.push(self.start_track(next));
                 }
-                Task::none()
+                Task::batch(tasks)
             }
         }
     }

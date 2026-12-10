@@ -12,6 +12,7 @@ mod domain;
 mod error;
 mod library;
 mod provider;
+mod tray;
 
 use std::fs;
 use std::path::Path;
@@ -169,6 +170,12 @@ fn run_self_check_inner(tmp: &Path) -> Result<(), AppError> {
     assert!(saw_err, "missing audio file must emit AudioEvent::Error");
     audio.shutdown();
     println!("[OK] Audio worker error handling & clean WASAPI shutdown (S6, S9, S10)");
+
+    let (rgba, w, h) = tray::build_spotify_green_rgba();
+    assert_eq!(w, 32);
+    assert_eq!(h, 32);
+    assert_eq!(rgba.len(), 32 * 32 * 4);
+    println!("[OK] System Tray 32x32 RGBA icon generation (REQ-504)");
 
     Ok(())
 }

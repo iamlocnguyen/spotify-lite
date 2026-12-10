@@ -7,6 +7,7 @@ description = "Ultra-lightweight (~25 MB RAM) native Rust music player — searc
 [dependencies]
 # Lightweight native GUI (no image bloat; defaults to tiny-skia ~25 MB RAM)
 iced = { version = "0.14", features = ["tokio"] }
+tray-icon = "0.21"
 
 # Native Windows WASAPI audio playback with pure-Rust MP3/M4A/AAC decoders
 rodio = { version = "0.20", default-features = false, features = ["symphonia-mp3", "symphonia-aac", "symphonia-isomp4", "symphonia-vorbis"] }
