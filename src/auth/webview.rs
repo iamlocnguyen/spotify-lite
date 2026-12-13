@@ -163,7 +163,8 @@ fn build_capture_script(silent: bool) -> String {
     if (sent || !accessToken) return;
     if (!force && !clientToken) {{
       if (!flushTimer) {{
-        flushTimer = setTimeout(function() {{ tryEmit(true); }}, 1200);
+        // Give clienttoken.spotify.com a ~2.2s window to complete before emitting without it.
+        flushTimer = setTimeout(function() {{ tryEmit(true); }}, 2200);
       }}
       return;
     }}

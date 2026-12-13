@@ -13,9 +13,13 @@ pub enum AppError {
     #[error("Chưa có yt-dlp. Hãy bấm 'Tải yt-dlp' ở góc trên để cài tự động 1 lần.")]
     MissingYtDlp,
 
-    /// Search, metadata parsing, or audio stream download failed.
+    /// Search, metadata parsing, or audio stream download failed (`yt-dlp` / `ffmpeg`).
     #[error("Lỗi tải nhạc: {0}")]
     Provider(String),
+
+    /// Spotify Web API HTTP, rate-limit, or JSON payload failure.
+    #[error("Lỗi Spotify API: {0}")]
+    SpotifyApi(String),
 
     /// Audio output device or decoder (`rodio` / `symphonia`) failed.
     #[error("Lỗi phát âm thanh: {0}")]

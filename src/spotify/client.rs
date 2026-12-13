@@ -1,9 +1,11 @@
 //! Official Spotify Web API HTTP client (`https://api.spotify.com/v1`) with
 //! strict host validation, `401` single-retry token refresh, and `429` backoff.
 
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use reqwest::Method;
+use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT};
 use serde::de::DeserializeOwned;
 use url::Url;
 
@@ -17,14 +19,18 @@ use crate::spotify::models::{
 };
 
 const OFFICIAL_API_BASE: &str = "https://api.spotify.com/v1";
-const MAX_RETRY_AFTER_SECS: u64 = 30;
+const INLINE_RETRY_MAX_SECS: u64 = 10;
+const DEFAULT_RETRY_AFTER_SECS: u64 = 5;
+const MAX_COOLDOWN_SECS: u64 = 300;
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-/// Authenticated client for Spotify Web API endpoints.
+/// Authenticated client for Spotify Web API endpoints with shared `429` cooldown.
 #[derive(Clone)]
 pub struct SpotifyClient {
     tokens: TokenManager,
     http: reqwest::Client,
     api_base: Url,
+    cooldown_until: Arc<Mutex<Option<Instant>>>,
 }
 
 impl SpotifyClient {
@@ -38,9 +44,17 @@ impl SpotifyClient {
     pub fn with_base_url(tokens: TokenManager, base: &str) -> Result<Self, AppError> {
         let api_base = Url::parse(base)
             .map_err(|e| AppError::InvalidInput(format!("URL Spotify API không hợp lệ: {e}")))?;
+
+        let mut default_headers = HeaderMap::new();
+        default_headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        default_headers.insert(ORIGIN, HeaderValue::from_static("https://open.spotify.com"));
+        default_headers.insert(REFERER, HeaderValue::from_static("https://open.spotify.com/"));
+        default_headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_USER_AGENT));
+
         let http = reqwest::Client::builder()
             .https_only(api_base.scheme() == "https")
             .redirect(reqwest::redirect::Policy::none())
+            .default_headers(default_headers)
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| AppError::Network(e.without_url().to_string()))?;
@@ -49,7 +63,54 @@ impl SpotifyClient {
             tokens,
             http,
             api_base,
+            cooldown_until: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Clears any active `429` rate-limit cooldown (for example on account logout).
+    pub fn clear_cooldown(&self) {
+        let mut guard = self
+            .cooldown_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    /// Returns the remaining `429` cooldown duration if Spotify recently rate-limited this client.
+    pub fn remaining_cooldown(&self) -> Option<Duration> {
+        let mut guard = self
+            .cooldown_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let until = (*guard)?;
+        let now = Instant::now();
+        if until > now {
+            Some(until.duration_since(now))
+        } else {
+            *guard = None;
+            None
+        }
+    }
+
+    fn set_cooldown(&self, duration: Duration) {
+        let new_until = Instant::now() + duration;
+        let mut guard = self
+            .cooldown_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(match *guard {
+            Some(existing) if existing > new_until => existing,
+            _ => new_until,
+        });
+    }
+
+    fn parse_retry_after_secs(headers: &HeaderMap) -> u64 {
+        headers
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_RETRY_AFTER_SECS)
+            .clamp(1, MAX_COOLDOWN_SECS)
     }
 
     /// Validates that `target` strictly matches the trusted API scheme, host, and port
@@ -73,13 +134,21 @@ impl SpotifyClient {
             .map_err(|e| AppError::InvalidInput(format!("Tạo URL Spotify API lỗi: {e}")))
     }
 
-    /// Executes an authenticated request with automatic single-retry on `401` and
-    /// bounded `Retry-After` handling on `429`.
+    /// Executes an authenticated request with shared `429` cooldown enforcement,
+    /// single-retry on `401`, and bounded inline retry for short `Retry-After <= 10s`.
     async fn send_checked(&self, method: Method, url: Url) -> Result<Option<Vec<u8>>, AppError> {
         self.validate_api_url(&url)?;
         let mut rejected_gen = None;
 
         for attempt in 0..3 {
+            // Fail fast during an active 429 cooldown so retries do not extend Spotify's lockout.
+            if let Some(rem) = self.remaining_cooldown() {
+                let secs = rem.as_secs().max(1);
+                return Err(AppError::SpotifyApi(format!(
+                    "Spotify đang giới hạn tần suất (429). Vui lòng thử lại sau {secs}s."
+                )));
+            }
+
             let (creds, gen_id) = self.tokens.access(rejected_gen).await?;
             let mut req = self
                 .http
@@ -117,34 +186,26 @@ impl SpotifyClient {
                             .into(),
                     ));
                 }
-                429 if attempt < 2 => {
-                    let wait = resp
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .unwrap_or(2);
-                    if wait > MAX_RETRY_AFTER_SECS {
-                        return Err(AppError::Provider(format!(
-                            "Spotify giới hạn tốc độ quá lâu ({wait}s). Vui lòng thử lại sau."
+                429 => {
+                    let wait = Self::parse_retry_after_secs(resp.headers());
+                    if attempt < 2 && wait <= INLINE_RETRY_MAX_SECS {
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                    } else {
+                        self.set_cooldown(Duration::from_secs(wait));
+                        return Err(AppError::SpotifyApi(format!(
+                            "Spotify đang giới hạn tần suất (429). Vui lòng thử lại sau {wait}s."
                         )));
                     }
-                    tokio::time::sleep(Duration::from_secs(wait.max(1))).await;
-                }
-                429 => {
-                    return Err(AppError::Provider(
-                        "Spotify đang giới hạn tần suất (429). Vui lòng thử lại sau ít giây.".into(),
-                    ));
                 }
                 status => {
-                    return Err(AppError::Provider(format!(
+                    return Err(AppError::SpotifyApi(format!(
                         "Spotify API trả mã lỗi HTTP {status}."
                     )));
                 }
             }
         }
 
-        Err(AppError::Provider(
+        Err(AppError::SpotifyApi(
             "Không thể hoàn tất yêu cầu tới Spotify API sau nhiều lần thử.".into(),
         ))
     }
@@ -153,9 +214,10 @@ impl SpotifyClient {
         let bytes = self
             .send_checked(Method::GET, url)
             .await?
-            .ok_or_else(|| AppError::Provider("Spotify API trả phản hồi rỗng.".into()))?;
-        serde_json::from_slice::<T>(&bytes)
-            .map_err(|e| AppError::Provider(format!("Không đọc được dữ liệu JSON từ Spotify: {e}")))
+            .ok_or_else(|| AppError::SpotifyApi("Spotify API trả phản hồi rỗng.".into()))?;
+        serde_json::from_slice::<T>(&bytes).map_err(|e| {
+            AppError::SpotifyApi(format!("Không đọc được dữ liệu JSON từ Spotify: {e}"))
+        })
     }
 
     /// Fetches the current authenticated user's profile (`GET /v1/me`).

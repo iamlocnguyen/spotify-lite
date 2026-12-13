@@ -10,7 +10,7 @@ use iced::widget::operation::{focus, snap_to};
 use iced::widget::scrollable;
 use iced::{Element, Size, Subscription, Task, Theme, event, keyboard, time, window};
 
-use crate::audio::{AudioCmd, AudioEvent, AudioHandle};
+use crate::audio::{AudioCmd, AudioEvent, AudioEventSource, AudioHandle};
 use crate::auth::store::{
     KeyringTokenStore, SpotifyAppConfig, TokenStore, default_spotify_config_path,
     load_spotify_config, save_spotify_config,
@@ -21,6 +21,7 @@ use crate::domain::{
     ActiveTab, NavHistory, NavRoute, PlayableItem, RepeatMode, Track, build_shuffle_order,
     clamp_volume, next_queue_index, prev_queue_index,
 };
+use crate::error::AppError;
 use crate::library::{self, UserLibrary};
 use crate::matcher::{self, MatchedCandidate};
 use crate::provider;
@@ -53,13 +54,68 @@ pub enum SidebarFilter {
 }
 
 /// Messages driving `PlayerApp`.
+/// Result of best-effort profile resolution after session authentication or restoration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProfileResolution {
+    pub display_name: String,
+    pub refreshed_from_api: bool,
+    pub warning: Option<String>,
+}
+
+/// Resolves the user's Spotify display name via `GET /v1/me` without failing login on transient
+/// `429` rate-limit or network errors once a valid session token is already held.
+///
+/// Propagates [`AppError::Auth`] (`401`/expired session) so invalid sessions still require re-auth.
+pub(crate) async fn resolve_profile_best_effort(
+    sp: &SpotifyClient,
+    cached_name: Option<String>,
+) -> Result<ProfileResolution, AppError> {
+    match sp.get_me().await {
+        Ok(me) => Ok(ProfileResolution {
+            display_name: me.display_name,
+            refreshed_from_api: true,
+            warning: None,
+        }),
+        Err(AppError::Auth(msg)) => Err(AppError::Auth(msg)),
+        Err(err) => {
+            let fallback = cached_name
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Tài khoản Spotify".into());
+            Ok(ProfileResolution {
+                display_name: fallback,
+                refreshed_from_api: false,
+                warning: Some(err.to_string()),
+            })
+        }
+    }
+}
+
+/// Returns `true` when an error message from [`SpotifyClient`] indicates HTTP `429` rate limiting.
+pub(crate) fn is_rate_limit_429(err: &str) -> bool {
+    err.contains("(429)")
+}
+
+/// Validates both the session `epoch` and search `seq` fencing tokens before applying
+/// an asynchronous search response to UI state.
+pub(crate) fn is_current_search_fence(
+    current_epoch: u64,
+    current_seq: u64,
+    logged_in: bool,
+    epoch: u64,
+    seq: u64,
+) -> bool {
+    logged_in && current_epoch == epoch && current_seq == seq
+}
+
 #[derive(Debug, Clone)]
 pub enum AppMsg {
     QueryChanged(String),
     ClearSearch,
     FocusSearch,
     SubmitSearch,
-    SpotifySearchDone(u64, Result<Vec<SpotifyTrack>, String>),
+    SpotifySearchDone(u64, u64, String, Result<Vec<SpotifyTrack>, String>),
+    YtDlpSearchDone(u64, u64, Result<Vec<Track>, String>),
     SwitchTab(ActiveTab),
     NavigateHome,
     GoBack,
@@ -104,6 +160,8 @@ pub enum AppMsg {
     PickCandidate(SpotifyTrack, Track),
     CloseCandidatePicker,
     AudioReady(u64, Track, Option<SpotifyTrack>, Result<PathBuf, String>),
+    AudioEvent(AudioEvent),
+    PrefetchDone(u64),
     TogglePause,
     NextTrack,
     PrevTrack,
@@ -117,8 +175,8 @@ pub enum AppMsg {
     CloseLoginPanel,
     StartWebViewLogin,
     CancelLogin,
-    LoginDone(u64, Result<String, String>),
-    SessionRestored(u64, Result<Option<String>, String>),
+    LoginDone(u64, Result<ProfileResolution, String>),
+    SessionRestored(u64, Result<Option<ProfileResolution>, String>),
     LogoutSpotify,
     LogoutDone(u64, Result<(), String>),
     LoadMoreSpotifyLiked,
@@ -162,6 +220,7 @@ pub struct PlayerApp {
     pub(crate) restoring_session: bool,
     pub(crate) auth_status: AuthStatus,
     account_epoch: u64,
+    search_seq: u64,
     tokens: TokenManager,
     spotify: SpotifyClient,
     pub(crate) spotify_liked: Vec<SpotifyTrack>,
@@ -204,7 +263,9 @@ pub struct PlayerApp {
     pub(crate) status_text: String,
     pub(crate) status_error: bool,
     play_gen: u64,
+    search_abort: Option<iced::task::Handle>,
     download_abort: Option<iced::task::Handle>,
+    prefetch_abort: Option<iced::task::Handle>,
     login_abort: Option<iced::task::Handle>,
     audio: AudioHandle,
     tray: Option<TrayHandle>,
@@ -266,12 +327,13 @@ impl PlayerApp {
         if restoring_session {
             let tm_boot = tokens.clone();
             let sp_boot = spotify.clone();
+            let cached_name = spotify_config.cached_display_name.clone();
             startup_task = Task::perform(
                 async move {
                     match tm_boot.restore_from_store().await {
                         Ok(true) => {
-                            let me = sp_boot.get_me().await?;
-                            Ok(Some(me.display_name))
+                            let profile = resolve_profile_best_effort(&sp_boot, cached_name).await?;
+                            Ok(Some(profile))
                         }
                         Ok(false) => Ok(None),
                         Err(err) => Err(err),
@@ -304,6 +366,7 @@ impl PlayerApp {
                 restoring_session,
                 auth_status: AuthStatus::Guest,
                 account_epoch: epoch,
+                search_seq: 0,
                 tokens,
                 spotify,
                 spotify_liked: Vec::new(),
@@ -346,7 +409,9 @@ impl PlayerApp {
                 status_text,
                 status_error: false,
                 play_gen: 0,
+                search_abort: None,
                 download_abort: None,
+                prefetch_abort: None,
                 login_abort: None,
                 audio: AudioHandle::spawn(),
                 tray,
@@ -357,12 +422,16 @@ impl PlayerApp {
     }
 
     fn subscription(&self) -> Subscription<AppMsg> {
-        let tick_ms = if self.is_playing { 250 } else { 500 };
-        Subscription::batch([
-            time::every(Duration::from_millis(tick_ms)).map(|_| AppMsg::Tick),
+        let mut subs = vec![
+            Subscription::run_with(self.audio.event_source(), audio_event_stream),
             window::close_requests().map(AppMsg::WindowCloseRequested),
             event::listen_with(Self::handle_window_event),
-        ])
+        ];
+        // Poll System Tray only once per second when active; audio progress/state is event-driven.
+        if self.tray.is_some() {
+            subs.push(time::every(Duration::from_millis(1000)).map(|_| AppMsg::Tick));
+        }
+        Subscription::batch(subs)
     }
 
     /// Maps `Ctrl+K` to Search focus and `Space` (only when not captured by any `text_input`)
@@ -454,6 +523,20 @@ impl PlayerApp {
         if let Some(p) = &self.library_path {
             let _ = library::save_library(p, &self.library);
         }
+    }
+
+    fn save_lib_async(&self) {
+        let Some(p) = self.library_path.clone() else {
+            return;
+        };
+        let lib = self.library.clone();
+        static SAVE_LIB_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        tokio::task::spawn_blocking(move || {
+            let lock = SAVE_LIB_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = library::save_library(&p, &lib);
+        });
     }
 
     fn save_cfg(&self) {
@@ -566,6 +649,7 @@ impl PlayerApp {
             gen_id: self.play_gen,
         });
         self.download_abort = None;
+        self.prefetch_abort = None;
         self.loading_track = false;
         self.is_playing = false;
         self.position_secs = 0;
@@ -583,6 +667,7 @@ impl PlayerApp {
         let gen_id = self.play_gen;
         self.audio.send(AudioCmd::Stop { gen_id });
         self.download_abort = None;
+        self.prefetch_abort = None;
         self.loading_track = true;
         self.is_playing = false;
         self.position_secs = 0;
@@ -595,7 +680,7 @@ impl PlayerApp {
         self.status_error = false;
         self.status_text = format!("Đang tải âm thanh: {} — {}...", track.title, track.artist);
         self.library.record_recent(&track);
-        self.save_lib();
+        self.save_lib_async();
 
         let (task, handle) = Task::perform(
             async move {
@@ -616,6 +701,7 @@ impl PlayerApp {
         let gen_id = self.play_gen;
         self.audio.send(AudioCmd::Stop { gen_id });
         self.download_abort = None;
+        self.prefetch_abort = None;
         self.loading_track = true;
         self.is_playing = false;
         self.position_secs = 0;
@@ -636,6 +722,56 @@ impl PlayerApp {
         )
         .abortable();
         self.download_abort = Some(handle.abort_on_drop());
+        task
+    }
+
+    /// Pre-caches the next queued track silently while the current track plays so
+    /// advancing to the next song starts instantly from local cache.
+    fn schedule_next_prefetch(&mut self) -> Task<AppMsg> {
+        self.prefetch_abort = None;
+        if self.repeat == RepeatMode::One {
+            return Task::none();
+        }
+        let Some(next_idx) = next_queue_index(
+            self.spotify_queue.len(),
+            self.spotify_queue_idx,
+            &self.shuffle_order,
+            self.repeat,
+            false,
+        ) else {
+            return Task::none();
+        };
+        if Some(next_idx) == self.spotify_queue_idx {
+            return Task::none();
+        }
+        let Some(next_item) = self.spotify_queue.get(next_idx).cloned() else {
+            return Task::none();
+        };
+        let gen_id = self.play_gen;
+        let cache_path = self.match_cache_path.clone();
+        let (task, handle) = Task::perform(
+            async move {
+                match next_item {
+                    PlayableItem::Local(track) => {
+                        if let Err(err) = provider::ensure_track_audio_cached(&track).await {
+                            tracing::debug!(id = %track.id, error = %err, "Prefetch skipped");
+                        }
+                    }
+                    PlayableItem::Spotify(sp) => {
+                        if let Ok((Some(track), _)) =
+                            matcher::resolve_spotify_track(&sp, cache_path.as_deref()).await
+                            && let Err(err) = provider::ensure_track_audio_cached(&track).await
+                        {
+                            tracing::debug!(id = %track.id, error = %err, "Prefetch skipped");
+                        }
+                    }
+                }
+                gen_id
+            },
+            AppMsg::PrefetchDone,
+        )
+        .abortable();
+        self.prefetch_abort = Some(handle.abort_on_drop());
         task
     }
 
@@ -697,13 +833,23 @@ impl PlayerApp {
                 || it.album_display().to_lowercase().contains(&fq)
         };
         match self.tab {
-            ActiveTab::Search => self
-                .spotify_search_results
-                .iter()
-                .cloned()
-                .map(PlayableItem::Spotify)
-                .filter(matches)
-                .collect(),
+            ActiveTab::Search => {
+                if !self.spotify_search_results.is_empty() {
+                    self.spotify_search_results
+                        .iter()
+                        .cloned()
+                        .map(PlayableItem::Spotify)
+                        .filter(matches)
+                        .collect()
+                } else {
+                    self.search_results
+                        .iter()
+                        .cloned()
+                        .map(PlayableItem::Local)
+                        .filter(matches)
+                        .collect()
+                }
+            }
             ActiveTab::Liked => {
                 if self.is_logged_in() && self.liked_source == LikedSource::Spotify {
                     self.spotify_liked
@@ -752,30 +898,34 @@ impl PlayerApp {
         }
     }
 
+    /// Starts the initial Spotify library sync sequentially (Liked first, then Playlists
+    /// upon completion) to avoid bursting `api.spotify.com` right after login.
     fn fetch_spotify_initial_data(&mut self) -> Task<AppMsg> {
         let epoch = self.account_epoch;
         self.loading_spotify_liked = true;
-        self.loading_playlists = true;
         let sp1 = self.spotify.clone();
+        Task::perform(
+            async move {
+                sp1.get_saved_tracks_page(None, 30)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |res| AppMsg::SpotifyLikedLoaded(epoch, true, res),
+        )
+    }
+
+    fn fetch_my_playlists_initial(&mut self) -> Task<AppMsg> {
+        let epoch = self.account_epoch;
+        self.loading_playlists = true;
         let sp2 = self.spotify.clone();
-        Task::batch([
-            Task::perform(
-                async move {
-                    sp1.get_saved_tracks_page(None, 30)
-                        .await
-                        .map_err(|e| e.to_string())
-                },
-                move |res| AppMsg::SpotifyLikedLoaded(epoch, true, res),
-            ),
-            Task::perform(
-                async move {
-                    sp2.get_my_playlists_page(None, 30)
-                        .await
-                        .map_err(|e| e.to_string())
-                },
-                move |res| AppMsg::SpotifyPlaylistsLoaded(epoch, true, res),
-            ),
-        ])
+        Task::perform(
+            async move {
+                sp2.get_my_playlists_page(None, 30)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |res| AppMsg::SpotifyPlaylistsLoaded(epoch, true, res),
+        )
     }
 
     fn start_webview_login(&mut self) -> Task<AppMsg> {
@@ -789,18 +939,54 @@ impl PlayerApp {
         let epoch = self.bump_epoch();
         let tm = self.tokens.clone();
         let sp = self.spotify.clone();
+        let cached_name = self.spotify_config.cached_display_name.clone();
 
         let (task, handle) = Task::perform(
             async move {
                 auth::login_with_webview(&tm).await?;
-                let me = sp.get_me().await?;
-                Ok::<String, crate::error::AppError>(me.display_name)
+                resolve_profile_best_effort(&sp, cached_name).await
             },
             move |res| AppMsg::LoginDone(epoch, res.map_err(|e| e.to_string())),
         )
         .abortable();
 
         self.login_abort = Some(handle.abort_on_drop());
+        task
+    }
+
+    fn is_current_search(&self, epoch: u64, seq: u64) -> bool {
+        is_current_search_fence(
+            self.account_epoch,
+            self.search_seq,
+            self.is_logged_in(),
+            epoch,
+            seq,
+        )
+    }
+
+    fn start_spotify_search(&mut self, epoch: u64, seq: u64, q: String) -> Task<AppMsg> {
+        self.status_error = false;
+        self.status_text = format!("Đang tìm '{q}' trên Spotify Web API...");
+        let sp = self.spotify.clone();
+        let query_ctx = q.clone();
+        let (task, handle) = Task::perform(
+            async move { sp.search_tracks(&q, 20).await.map_err(|e| e.to_string()) },
+            move |res| AppMsg::SpotifySearchDone(epoch, seq, query_ctx.clone(), res),
+        )
+        .abortable();
+        self.search_abort = Some(handle.abort_on_drop());
+        task
+    }
+
+    fn start_ytdlp_search(&mut self, epoch: u64, seq: u64, q: String) -> Task<AppMsg> {
+        self.status_error = false;
+        self.status_text = format!("Spotify API giới hạn (429) — đang tìm '{q}' qua yt-dlp...");
+        let (task, handle) = Task::perform(
+            async move { provider::search_tracks(&q, 10).await.map_err(|e| e.to_string()) },
+            move |res| AppMsg::YtDlpSearchDone(epoch, seq, res),
+        )
+        .abortable();
+        self.search_abort = Some(handle.abort_on_drop());
         task
     }
 
@@ -825,40 +1011,76 @@ impl PlayerApp {
                 if !self.require_login_for_playback() {
                     return Task::none();
                 }
-                if self.searching {
-                    return Task::none();
-                }
                 let q = self.query.trim().to_owned();
                 if q.is_empty() {
                     self.status_error = true;
                     self.status_text = "Hãy nhập tên bài hát hoặc ca sĩ.".into();
                     return Task::none();
                 }
-                let nav_task = self.navigate_to(NavRoute::Search);
-                self.searching = true;
-                self.status_error = false;
+                // Bump search_seq and clear both result lists immediately so stale responses
+                // from superseded queries cannot overwrite or linger in the UI.
+                self.search_seq = self.search_seq.wrapping_add(1);
                 let epoch = self.account_epoch;
-                self.status_text = format!("Đang tìm '{q}' trên Spotify Web API...");
-                let sp = self.spotify.clone();
-                let search_task = Task::perform(
-                    async move { sp.search_tracks(&q, 20).await.map_err(|e| e.to_string()) },
-                    move |res| AppMsg::SpotifySearchDone(epoch, res),
-                );
+                let seq = self.search_seq;
+                self.search_abort = None;
+                self.spotify_search_results.clear();
+                self.search_results.clear();
+                self.searching = true;
+
+                let nav_task = self.navigate_to(NavRoute::Search);
+                let search_task = if self.spotify.remaining_cooldown().is_some() {
+                    self.start_ytdlp_search(epoch, seq, q)
+                } else {
+                    self.start_spotify_search(epoch, seq, q)
+                };
                 Task::batch([nav_task, search_task])
             }
-            AppMsg::SpotifySearchDone(epoch, res) => {
-                if epoch != self.account_epoch {
+            AppMsg::SpotifySearchDone(epoch, seq, q, res) => {
+                if !self.is_current_search(epoch, seq) {
                     return Task::none();
                 }
-                self.searching = false;
                 match res {
                     Ok(tracks) => {
+                        self.search_abort = None;
+                        self.searching = false;
                         self.status_error = false;
                         self.status_text = format!("Spotify trả về {} bài hát.", tracks.len());
                         self.spotify_search_results = tracks;
                     }
+                    Err(err) if is_rate_limit_429(&err) => {
+                        return self.start_ytdlp_search(epoch, seq, q);
+                    }
                     Err(err) => {
+                        self.search_abort = None;
+                        self.searching = false;
                         self.handle_auth_error_if_needed(&err);
+                        self.status_error = true;
+                        self.status_text = err;
+                    }
+                }
+                Task::none()
+            }
+            AppMsg::YtDlpSearchDone(epoch, seq, res) => {
+                if !self.is_current_search(epoch, seq) {
+                    return Task::none();
+                }
+                self.search_abort = None;
+                self.searching = false;
+                match res {
+                    Ok(tracks) => {
+                        self.ytdlp_ready = true;
+                        self.status_error = false;
+                        self.status_text = if tracks.is_empty() {
+                            "Không tìm thấy bài hát nào qua yt-dlp.".into()
+                        } else {
+                            format!(
+                                "Spotify API giới hạn (429) — tìm thấy {} bài qua yt-dlp.",
+                                tracks.len()
+                            )
+                        };
+                        self.search_results = tracks;
+                    }
+                    Err(err) => {
                         self.status_error = true;
                         self.status_text = err;
                     }
@@ -1280,6 +1502,7 @@ impl PlayerApp {
                     Ok(path) => {
                         self.status_error = false;
                         self.status_text.clear();
+                        self.is_playing = true;
                         let dur = spotify_meta
                             .as_ref()
                             .map(|s| s.duration_secs)
@@ -1290,6 +1513,7 @@ impl PlayerApp {
                             path,
                             duration_secs: dur,
                         });
+                        return self.schedule_next_prefetch();
                     }
                     Err(err) => {
                         self.is_playing = false;
@@ -1299,11 +1523,20 @@ impl PlayerApp {
                 }
                 Task::none()
             }
+            AppMsg::AudioEvent(ev) => self.handle_audio_event(ev),
+            AppMsg::PrefetchDone(gen_id) => {
+                if gen_id == self.play_gen {
+                    self.prefetch_abort = None;
+                }
+                Task::none()
+            }
             AppMsg::TogglePause => {
                 if !self.require_login_for_playback() {
                     return Task::none();
                 }
                 if !self.loading_track && self.now_playing_item.is_some() {
+                    // Optimistic update so button icon reacts instantly without waiting for worker.
+                    self.is_playing = !self.is_playing;
                     self.audio.send(AudioCmd::TogglePause);
                 }
                 Task::none()
@@ -1444,17 +1677,30 @@ impl PlayerApp {
                 self.login_abort = None;
                 self.restoring_session = false;
                 match res {
-                    Ok(display_name) => {
+                    Ok(profile) => {
                         self.spotify_config.authorized_at_unix = Self::current_unix_secs();
+                        if profile.refreshed_from_api {
+                            self.spotify_config.cached_display_name =
+                                Some(profile.display_name.clone());
+                        }
                         self.save_cfg();
                         self.auth_status = AuthStatus::LoggedIn {
-                            display_name: display_name.clone(),
+                            display_name: profile.display_name.clone(),
                         };
                         self.show_login_panel = false;
                         self.liked_source = LikedSource::Spotify;
+                        if let Some(warn) = profile.warning {
+                            self.status_error = true;
+                            self.status_text = format!(
+                                "Đã đăng nhập Spotify nhưng tạm chưa tải được hồ sơ: {warn}"
+                            );
+                            return Task::none();
+                        }
                         self.status_error = false;
-                        self.status_text =
-                            format!("Đã đăng nhập Spotify ({display_name})! Bạn đã có thể nghe nhạc.");
+                        self.status_text = format!(
+                            "Đã đăng nhập Spotify ({})! Bạn đã có thể nghe nhạc.",
+                            profile.display_name
+                        );
                         return self.fetch_spotify_initial_data();
                     }
                     Err(err) => {
@@ -1471,13 +1717,26 @@ impl PlayerApp {
                 }
                 self.restoring_session = false;
                 match res {
-                    Ok(Some(display_name)) => {
+                    Ok(Some(profile)) => {
+                        if profile.refreshed_from_api {
+                            self.spotify_config.cached_display_name =
+                                Some(profile.display_name.clone());
+                            self.save_cfg();
+                        }
                         self.auth_status = AuthStatus::LoggedIn {
-                            display_name: display_name.clone(),
+                            display_name: profile.display_name.clone(),
                         };
                         self.liked_source = LikedSource::Spotify;
+                        if let Some(warn) = profile.warning {
+                            self.status_error = true;
+                            self.status_text = format!(
+                                "Đã khôi phục phiên Spotify nhưng tạm chưa tải được hồ sơ: {warn}"
+                            );
+                            return Task::none();
+                        }
                         self.status_error = false;
-                        self.status_text = format!("Đã kết nối Spotify ({display_name}).");
+                        self.status_text =
+                            format!("Đã kết nối Spotify ({}).", profile.display_name);
                         return self.fetch_spotify_initial_data();
                     }
                     Ok(None) => {}
@@ -1491,14 +1750,19 @@ impl PlayerApp {
             }
             AppMsg::LogoutSpotify => {
                 self.login_abort = None;
+                self.search_abort = None;
+                self.searching = false;
                 self.restoring_session = false;
                 let epoch = self.bump_epoch();
+                self.search_seq = self.search_seq.wrapping_add(1);
+                self.spotify.clear_cooldown();
                 self.stop_playback();
                 self.spotify_queue.clear();
                 self.spotify_queue_idx = None;
                 self.shuffle_order.clear();
                 self.auth_status = AuthStatus::Guest;
                 self.liked_source = LikedSource::Local;
+                self.search_results.clear();
                 self.spotify_search_results.clear();
                 self.spotify_liked.clear();
                 self.spotify_liked_ids.clear();
@@ -1514,6 +1778,7 @@ impl PlayerApp {
                     self.tab = ActiveTab::Home;
                 }
                 self.spotify_config.authorized_at_unix = None;
+                self.spotify_config.cached_display_name = None;
                 self.save_cfg();
                 self.status_error = false;
                 self.status_text = "Đang đăng xuất và xoá token Spotify...".into();
@@ -1576,6 +1841,9 @@ impl PlayerApp {
                             }
                         }
                         self.spotify_liked_next = page.next;
+                        if reset {
+                            return self.fetch_my_playlists_initial();
+                        }
                     }
                     Err(err) => {
                         self.handle_auth_error_if_needed(&err);
@@ -1745,7 +2013,9 @@ impl PlayerApp {
                     window::set_mode(id, window::Mode::Hidden)
                 } else {
                     self.login_abort = None;
+                    self.search_abort = None;
                     self.download_abort = None;
+                    self.prefetch_abort = None;
                     self.audio.shutdown();
                     iced::exit()
                 }
@@ -1777,6 +2047,7 @@ impl PlayerApp {
                                     && !self.loading_track
                                     && self.now_playing_item.is_some()
                                 {
+                                    self.is_playing = !self.is_playing;
                                     self.audio.send(AudioCmd::TogglePause);
                                 }
                             }
@@ -1787,7 +2058,9 @@ impl PlayerApp {
                             }
                             TrayAction::Quit => {
                                 self.login_abort = None;
+                                self.search_abort = None;
                                 self.download_abort = None;
+                                self.prefetch_abort = None;
                                 self.audio.shutdown();
                                 self.tray = None;
                                 return iced::exit();
@@ -1796,39 +2069,42 @@ impl PlayerApp {
                     }
                 }
 
-                let mut advance = false;
-                for ev in self.audio.drain_events() {
-                    if ev.gen_id() != self.play_gen {
-                        continue;
-                    }
-                    match ev {
-                        AudioEvent::StateChanged {
-                            is_playing,
-                            position_secs,
-                            duration_secs,
-                            ..
-                        } => {
-                            self.is_playing = is_playing;
-                            self.position_secs = position_secs;
-                            if duration_secs > 0 {
-                                self.duration_secs = duration_secs;
-                            }
-                        }
-                        AudioEvent::TrackEnded { .. } => {
-                            self.is_playing = false;
-                            advance = true;
-                        }
-                        AudioEvent::Error { message, .. } => {
-                            self.is_playing = false;
-                            self.status_error = true;
-                            self.status_text = message;
-                        }
-                    }
-                }
-                if advance && self.is_logged_in() {
-                    tasks.push(self.advance_queue(false));
-                }
                 Task::batch(tasks)
+            }
+        }
+    }
+
+    fn handle_audio_event(&mut self, ev: AudioEvent) -> Task<AppMsg> {
+        if ev.gen_id() != self.play_gen {
+            return Task::none();
+        }
+        match ev {
+            AudioEvent::StateChanged {
+                is_playing,
+                position_secs,
+                duration_secs,
+                ..
+            } => {
+                self.is_playing = is_playing;
+                self.position_secs = position_secs;
+                if duration_secs > 0 {
+                    self.duration_secs = duration_secs;
+                }
+                Task::none()
+            }
+            AudioEvent::TrackEnded { .. } => {
+                self.is_playing = false;
+                if self.is_logged_in() {
+                    self.advance_queue(false)
+                } else {
+                    Task::none()
+                }
+            }
+            AudioEvent::Error { message, .. } => {
+                self.is_playing = false;
+                self.status_error = true;
+                self.status_text = message;
+                Task::none()
             }
         }
     }
@@ -1836,4 +2112,21 @@ impl PlayerApp {
     fn view(&self) -> Element<'_, AppMsg> {
         ui::view(self)
     }
+}
+
+fn audio_event_stream(
+    src: &AudioEventSource,
+) -> iced::futures::stream::BoxStream<'static, AppMsg> {
+    let rx_slot = src.rx.clone();
+    Box::pin(iced::stream::channel(64, async move |mut output| {
+        use iced::futures::SinkExt;
+        let rx = rx_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut rx) = rx {
+            while let Some(ev) = rx.recv().await {
+                let _ = output.send(AppMsg::AudioEvent(ev)).await;
+            }
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }))
 }

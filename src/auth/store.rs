@@ -111,6 +111,7 @@ impl TokenStore for MemoryTokenStore {
 #[serde(default)]
 pub struct SpotifyAppConfig {
     pub authorized_at_unix: Option<u64>,
+    pub cached_display_name: Option<String>,
 }
 
 /// Resolves the default `spotify_config.json` path.

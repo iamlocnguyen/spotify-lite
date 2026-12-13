@@ -169,15 +169,20 @@ fn view_active_destination<'a>(
                 .filter(|t| matches_local_filter(t, &filter_q))
                 .cloned()
                 .collect();
-            let count = if app.is_logged_in() {
-                filtered_sp.len()
-            } else {
+            let using_ytdlp_fallback = app.is_logged_in()
+                && app.spotify_search_results.is_empty()
+                && !app.search_results.is_empty();
+            let count = if !app.is_logged_in() || using_ytdlp_fallback {
                 filtered_local.len()
-            };
-            let source_lbl = if app.is_logged_in() {
-                "SPOTIFY WEB API"
             } else {
+                filtered_sp.len()
+            };
+            let source_lbl = if !app.is_logged_in() {
                 "YÊU CẦU ĐĂNG NHẬP"
+            } else if using_ytdlp_fallback {
+                "YT-DLP (SPOTIFY 429 FALLBACK)"
+            } else {
+                "SPOTIFY WEB API"
             };
             col = col.push(view_hero(
                 Color::from_rgb8(32, 48, 40),
@@ -195,6 +200,14 @@ fn view_active_destination<'a>(
                 col = col.push(empty_hint(
                     "Vui lòng bấm 'Đăng nhập Spotify' ở thanh trên cùng để tìm kiếm và phát nhạc.",
                 ));
+            } else if using_ytdlp_fallback {
+                if filtered_local.is_empty() {
+                    col = col.push(empty_hint("Không có bài hát nào khớp bộ lọc hiện tại."));
+                } else {
+                    col = push_virtual_local_rows(app, col, &filtered_local, size, head_h);
+                }
+            } else if app.searching && app.spotify_search_results.is_empty() {
+                col = col.push(empty_hint("Đang tìm kiếm bài hát..."));
             } else if app.spotify_search_results.is_empty() {
                 col = col.push(empty_hint(
                     "Nhập tên bài hát hoặc ca sĩ vào thanh tìm kiếm phía trên rồi nhấn Enter.",

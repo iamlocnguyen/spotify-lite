@@ -208,26 +208,35 @@ fn run_cli_setup() -> Result<String, AppError> {
 }
 
 /// Runs a real end-to-end verification: searches a real song via `yt-dlp`,
-/// downloads & converts to `.mp3`, and decodes real PCM audio samples with `rodio`.
+/// downloads native audio directly (`.m4a`/`.mp3`), decodes PCM samples, and verifies seeking.
 fn run_live_audio_check() -> Result<(), AppError> {
     let rt = tokio::runtime::Runtime::new()
         .map_err(|e| AppError::io("init tokio runtime", e))?;
     rt.block_on(async {
+        let t_search = std::time::Instant::now();
         let tracks = provider::search_tracks("Sơn Tùng M-TP Lạc Trôi", 3).await?;
+        let search_ms = t_search.elapsed().as_millis();
         if tracks.is_empty() {
             return Err(AppError::Provider("search returned 0 tracks".into()));
         }
         let first = &tracks[0];
         println!(
-            "[LIVE] Found: '{}' by '{}' ({})",
+            "[LIVE] Found in {search_ms} ms: '{}' by '{}' ({})",
             first.title,
             first.artist,
             format_duration(first.duration_secs)
         );
+        let t_dl = std::time::Instant::now();
         let path = provider::ensure_track_audio_cached(first).await?;
+        let dl_ms = t_dl.elapsed().as_millis();
         let (channels, sample_rate) = audio::verify_audio_decodable(&path)?;
+        let seek_target = std::time::Duration::from_secs((first.duration_secs / 2).max(1));
+        audio::verify_audio_seekable(&path, seek_target)?;
+        let t_hit = std::time::Instant::now();
+        let _hit = provider::ensure_track_audio_cached(first).await?;
+        let hit_ms = t_hit.elapsed().as_millis();
         println!(
-            "[LIVE] Decoded real audio: {} ({} ch, {} Hz)",
+            "[LIVE] Decoded & seeked real audio in {dl_ms} ms (cache hit: {hit_ms} ms): {} ({} ch, {} Hz)",
             path.display(),
             channels,
             sample_rate
@@ -681,7 +690,9 @@ fn run_spotify_auth_self_checks(tmp: &Path) -> Result<(), AppError> {
                 let mut req_buf = [0u8; 2048];
                 let n = conn.read(&mut req_buf).await.unwrap_or(0);
                 let req_str = String::from_utf8_lossy(&req_buf[..n]).to_ascii_lowercase();
-                if req_str.contains("client-token: api_ct_0123456789") {
+                if req_str.contains("client-token: api_ct_0123456789")
+                    && req_str.contains("origin: https://open.spotify.com")
+                {
                     saw_ct_c.fetch_add(1, Ordering::SeqCst);
                 }
                 let body = if idx == 0 {
@@ -706,7 +717,7 @@ fn run_spotify_auth_self_checks(tmp: &Path) -> Result<(), AppError> {
         })
         .await?;
         let client = spotify::SpotifyClient::with_base_url(
-            tm2,
+            tm2.clone(),
             &format!("http://127.0.0.1:{api_port}/v1"),
         )?;
         let page = client.get_playlist_items_page("pl1", None, 20).await?;
@@ -721,6 +732,119 @@ fn run_spotify_auth_self_checks(tmp: &Path) -> Result<(), AppError> {
                 .is_err()
         );
         api_srv.abort();
+
+        // 4e. 429 shared cooldown, Retry-After inline recovery, non-fatal profile fallback, and 401 strictness
+        let rl_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| AppError::io("bind mock 429 api", e))?;
+        let rl_port = rl_listener.local_addr().unwrap().port();
+        let rl_hits = Arc::new(AtomicUsize::new(0));
+        let rl_hits_srv = Arc::clone(&rl_hits);
+        let rl_srv = tokio::spawn(async move {
+            for idx in 0..6 {
+                let Ok((mut conn, _)) = rl_listener.accept().await else {
+                    break;
+                };
+                rl_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 2048];
+                let _ = conn.read(&mut req_buf).await;
+                let resp = match idx {
+                    // 0: long 429 (59s) triggers shared cooldown immediately
+                    0 => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 59\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+                    // 1 (after clear_cooldown): absurd Retry-After clamps to 300s ceiling
+                    1 => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 999999\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+                    // 2 (after clear_cooldown): Retry-After: 0 clamps to 1s and retries inline
+                    2 => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+                    // 3 (inline retry succeeds)
+                    3 => {
+                        let body = r#"{"id":"u1","display_name":"Minh"}"#;
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
+                    // 4: 500 Internal Server Error -> AppError::SpotifyApi (non-fatal for profile fallback)
+                    4 => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+                    // 5: 401 -> exhausted refresher returns AppError::Auth
+                    _ => "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+                };
+                let _ = conn.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let rl_client = spotify::SpotifyClient::with_base_url(
+            tm2,
+            &format!("http://127.0.0.1:{rl_port}/v1"),
+        )?;
+        let err_429 = rl_client.get_me().await.unwrap_err();
+        let err_429_msg = err_429.to_string();
+        assert!(matches!(err_429, AppError::SpotifyApi(_)));
+        assert!(err_429_msg.starts_with("Lỗi Spotify API:"));
+        assert!(err_429_msg.contains("59s"));
+        assert!(!err_429_msg.contains("Lỗi tải nhạc:"));
+        assert_eq!(rl_hits.load(Ordering::SeqCst), 1);
+
+        // During active cooldown, resolve_profile_best_effort must fail-fast with 0 extra HTTP hits
+        let prof_cached = app::resolve_profile_best_effort(&rl_client, Some("  Minh  ".into())).await?;
+        assert_eq!(prof_cached.display_name, "Minh");
+        assert!(!prof_cached.refreshed_from_api);
+        assert!(prof_cached.warning.is_some());
+        assert_eq!(rl_hits.load(Ordering::SeqCst), 1);
+
+        let prof_default = app::resolve_profile_best_effort(&rl_client, Some("   ".into())).await?;
+        assert_eq!(prof_default.display_name, "Tài khoản Spotify");
+        assert_eq!(rl_hits.load(Ordering::SeqCst), 1);
+
+        // Absurd Retry-After: 999999 must clamp to 300s max ceiling (S2)
+        rl_client.clear_cooldown();
+        let err_clamped = rl_client.get_me().await.unwrap_err().to_string();
+        assert!(err_clamped.contains("300s"));
+        assert_eq!(rl_hits.load(Ordering::SeqCst), 2);
+
+        // After clearing cooldown, Retry-After: 0 clamps to 1s and recovers inline to 200 OK
+        rl_client.clear_cooldown();
+        let prof_ok = app::resolve_profile_best_effort(&rl_client, None).await?;
+        assert_eq!(prof_ok.display_name, "Minh");
+        assert!(prof_ok.refreshed_from_api);
+        assert!(prof_ok.warning.is_none());
+        assert_eq!(rl_hits.load(Ordering::SeqCst), 4);
+
+        // HTTP 500 falls back cleanly via resolve_profile_best_effort without triggering cooldown (S8)
+        let prof_500 = app::resolve_profile_best_effort(&rl_client, Some("Minh".into())).await?;
+        assert_eq!(prof_500.display_name, "Minh");
+        assert!(!prof_500.refreshed_from_api);
+        assert!(prof_500.warning.as_deref().is_some_and(|w| w.contains("HTTP 500")));
+        assert!(rl_client.remaining_cooldown().is_none());
+        assert_eq!(rl_hits.load(Ordering::SeqCst), 5);
+
+        // 401 must still fail hard as AppError::Auth even in resolve_profile_best_effort (S4)
+        let err_401 = app::resolve_profile_best_effort(&rl_client, Some("Minh".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err_401, AppError::Auth(_)));
+        assert_eq!(rl_hits.load(Ordering::SeqCst), 6);
+        rl_srv.abort();
+
+        // SpotifyAppConfig backward-compatible JSON + cached_display_name persistence
+        let old_cfg: auth::store::SpotifyAppConfig =
+            serde_json::from_str(r#"{"authorized_at_unix":1700000000}"#).unwrap();
+        assert_eq!(old_cfg.authorized_at_unix, Some(1700000000));
+        assert_eq!(old_cfg.cached_display_name, None);
+        let cfg_path = tmp.join("spotify_config_check.json");
+        let new_cfg = auth::store::SpotifyAppConfig {
+            authorized_at_unix: Some(1700000100),
+            cached_display_name: Some("Minh".into()),
+        };
+        auth::store::save_spotify_config(&cfg_path, &new_cfg)?;
+        assert_eq!(auth::store::load_spotify_config(&cfg_path), new_cfg);
+
+        // Search 429 fallback predicate & epoch/search_seq fencing (S4, S5, S6, S7)
+        assert!(app::is_rate_limit_429(&err_429_msg));
+        assert!(!app::is_rate_limit_429(&err_401.to_string()));
+        assert!(!app::is_rate_limit_429("Lỗi đăng nhập: 403 Từ chối truy cập"));
+        assert!(!app::is_rate_limit_429("Lỗi Spotify API: Spotify API trả mã lỗi HTTP 500."));
+        assert!(app::is_current_search_fence(2, 5, true, 2, 5));
+        assert!(!app::is_current_search_fence(2, 6, true, 2, 5)); // superseded query
+        assert!(!app::is_current_search_fence(3, 5, true, 2, 5)); // post-logout epoch
+        assert!(!app::is_current_search_fence(2, 5, false, 2, 5)); // logged out
+
         Ok::<(), AppError>(())
     })?;
     println!("[OK] TokenManager single-flight/logout-race & SpotifyClient guards (S1-S9)");

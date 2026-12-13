@@ -4,10 +4,12 @@
 //! files so `rodio` (`symphonia-mp3`) decodes and seeks with 100% reliability.
 //! Falls back to `.m4a` when `ffmpeg` is absent.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use directories::ProjectDirs;
@@ -22,10 +24,50 @@ pub const YTDLP_WINDOWS_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
 
 /// Maximum cached audio files retained in `%LOCALAPPDATA%\spotify-lite\...\cache`.
-const MAX_CACHED_FILES: usize = 20;
+const MAX_CACHED_FILES: usize = 50;
 
 /// Monotonic counter used to isolate concurrent temporary download directories.
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+static CACHED_YTDLP_BIN: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static CACHED_FFMPEG_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static CACHED_DENO_BIN: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static IN_FLIGHT_TRACKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn cached_path_or_resolve(
+    slot: &OnceLock<Mutex<Option<PathBuf>>>,
+    is_valid: impl Fn(&Path) -> bool,
+    resolve: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let lock = slot.get_or_init(|| Mutex::new(None));
+    {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = guard.as_ref()
+            && is_valid(p)
+        {
+            return Some(p.clone());
+        }
+    }
+    let found = resolve();
+    if let Some(p) = &found {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(p.clone());
+    }
+    found
+}
+
+fn track_download_mutex(safe_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let lock = IN_FLIGHT_TRACKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    // Opportunistically prune idle entries so long-running sessions keep bounded memory.
+    if map.len() > 64 {
+        map.retain(|_, m| Arc::strong_count(m) > 1);
+    }
+    map.entry(safe_id.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 
 /// RAII guard that removes a temporary staging directory on every exit path.
 struct TempDirGuard(PathBuf);
@@ -169,12 +211,18 @@ pub fn resolve_external_ytdlp_binary() -> Option<PathBuf> {
 
 /// Locates `yt-dlp.exe` with priority `<app_root>\env\bin` -> `%LOCALAPPDATA%` -> `PATH`.
 pub fn resolve_ytdlp_binary() -> Option<PathBuf> {
-    if let Some(local) = local_env_bin_dir().map(|d| d.join(TOOL_YTDLP.file))
-        && is_plausible_exe(&local, TOOL_YTDLP)
-    {
-        return Some(local);
-    }
-    resolve_external_ytdlp_binary()
+    cached_path_or_resolve(
+        &CACHED_YTDLP_BIN,
+        |p| is_plausible_exe(p, TOOL_YTDLP),
+        || {
+            if let Some(local) = local_env_bin_dir().map(|d| d.join(TOOL_YTDLP.file))
+                && is_plausible_exe(&local, TOOL_YTDLP)
+            {
+                return Some(local);
+            }
+            resolve_external_ytdlp_binary()
+        },
+    )
 }
 
 /// Checks whether `dir` contains valid `ffmpeg.exe` and `ffprobe.exe` binaries.
@@ -227,12 +275,14 @@ pub fn resolve_external_ffmpeg_dir() -> Option<PathBuf> {
 /// Resolves a directory containing both `ffmpeg.exe` and `ffprobe.exe`,
 /// prioritizing `<app_root>\env\bin` before `PATH` and WinGet.
 pub fn resolve_ffmpeg_dir() -> Option<PathBuf> {
-    if let Some(local) = local_env_bin_dir()
-        && is_valid_ffmpeg_dir(&local)
-    {
-        return Some(local);
-    }
-    resolve_external_ffmpeg_dir()
+    cached_path_or_resolve(&CACHED_FFMPEG_DIR, is_valid_ffmpeg_dir, || {
+        if let Some(local) = local_env_bin_dir()
+            && is_valid_ffmpeg_dir(&local)
+        {
+            return Some(local);
+        }
+        resolve_external_ffmpeg_dir()
+    })
 }
 
 /// Resolves `deno.exe` outside `<app_root>\env\bin` (`PATH` and WinGet).
@@ -264,12 +314,18 @@ pub fn resolve_external_deno_binary() -> Option<PathBuf> {
 
 /// Resolves `deno.exe` with priority `<app_root>\env\bin` -> `PATH` -> WinGet.
 pub fn resolve_deno_binary() -> Option<PathBuf> {
-    if let Some(local) = local_env_bin_dir().map(|d| d.join(TOOL_DENO.file))
-        && is_plausible_exe(&local, TOOL_DENO)
-    {
-        return Some(local);
-    }
-    resolve_external_deno_binary()
+    cached_path_or_resolve(
+        &CACHED_DENO_BIN,
+        |p| is_plausible_exe(p, TOOL_DENO),
+        || {
+            if let Some(local) = local_env_bin_dir().map(|d| d.join(TOOL_DENO.file))
+                && is_plausible_exe(&local, TOOL_DENO)
+            {
+                return Some(local);
+            }
+            resolve_external_deno_binary()
+        },
+    )
 }
 
 fn find_on_path(base_name: &str) -> Option<PathBuf> {
@@ -428,17 +484,15 @@ pub async fn search_tracks(query: &str, limit: usize) -> Result<Vec<Track>, AppE
     let search_arg = format!("ytsearch{clamped_limit}:{clean}");
 
     let mut cmd = tokio::process::Command::new(&ytdlp);
+    // Flat playlist search only fetches metadata and never executes player JS, so skip Deno here.
     cmd.args([
         "--dump-json",
         "--flat-playlist",
         "--no-warnings",
         "--skip-download",
+        "--",
+        &search_arg,
     ]);
-    if let Some(deno) = resolve_deno_binary() {
-        cmd.arg("--js-runtimes")
-            .arg(format!("deno:{}", deno.display()));
-    }
-    cmd.args(["--", &search_arg]);
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -486,10 +540,10 @@ pub fn is_valid_cached_audio(path: &Path, expected_duration_secs: u64) -> bool {
     true
 }
 
-/// Runs `yt-dlp` into an isolated staging directory and returns the produced audio file.
+/// Runs `yt-dlp` into an isolated staging directory to produce a `rodio`-compatible audio file.
 ///
-/// When `extract_mp3` is `true`, uses `ffmpeg` to extract a standard `.mp3` for
-/// reliable seeking; otherwise downloads the native `.m4a`/audio container directly.
+/// When `ffmpeg` is available, extracts standard `.mp3` (`-q:a 6`) because `rodio 0.20.1`'s
+/// `symphonia-isomp4` panics on fragmented YouTube `.m4a` streams.
 async fn run_ytdlp_download(
     ytdlp: &Path,
     validated_url: &Url,
@@ -504,8 +558,6 @@ async fn run_ytdlp_download(
     // Terminate yt-dlp immediately if the user switches tracks and aborts this task.
     cmd.kill_on_drop(true);
     if let Some(ff_dir) = ffmpeg_dir {
-        // Extracting to standard MP3 via ffmpeg guarantees reliable
-        // symphonia decoding + instant seeking in rodio.
         cmd.args([
             "-f",
             "bestaudio[ext=m4a]/bestaudio",
@@ -513,7 +565,7 @@ async fn run_ytdlp_download(
             "--audio-format",
             "mp3",
             "--audio-quality",
-            "5",
+            "6",
             "--no-playlist",
             "--no-warnings",
             "--no-part",
@@ -523,7 +575,7 @@ async fn run_ytdlp_download(
     } else {
         cmd.args([
             "-f",
-            "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio",
+            "bestaudio[ext=mp3]/bestaudio[ext=m4a]/bestaudio",
             "--no-playlist",
             "--no-warnings",
             "--no-part",
@@ -579,8 +631,8 @@ fn promote_staged_audio(staged: &Path, cache_dir: &Path, safe_id: &str) -> Resul
     Ok(dest)
 }
 
-/// Downloads a track into an isolated temporary directory, verifies it is
-/// decodable and non-truncated, and atomically promotes it into `cache_dir`.
+/// Downloads a track into an isolated staging directory, validates it via `spawn_blocking`,
+/// and atomically promotes it into `cache_dir`.
 async fn download_and_stage_track(
     ytdlp: &Path,
     validated_url: &Url,
@@ -597,7 +649,13 @@ async fn download_and_stage_track(
 
     let staged =
         run_ytdlp_download(ytdlp, validated_url, &staging_dir, safe_id, ffmpeg_dir).await?;
-    if !is_valid_cached_audio(&staged, expected_duration_secs) {
+    let staged_check = staged.clone();
+    let valid = tokio::task::spawn_blocking(move || {
+        is_valid_cached_audio(&staged_check, expected_duration_secs)
+    })
+    .await
+    .map_err(|e| AppError::Provider(format!("audio validation task failed: {e}")))?;
+    if !valid {
         return Err(AppError::Provider(
             "File âm thanh tải về bị lỗi hoặc không đầy đủ".into(),
         ));
@@ -605,69 +663,62 @@ async fn download_and_stage_track(
     promote_staged_audio(&staged, cache_dir, safe_id)
 }
 
-/// Downloads and caches `track` locally as a `rodio`-compatible `.mp3` (when
-/// `ffmpeg` is present) or `.m4a` file, pruning old files beyond [`MAX_CACHED_FILES`].
-///
-/// Downloads are staged in a per-call temp directory and verified decodable
-/// before moving into `cache_dir`, so interrupted or corrupt conversions never
-/// poison the cache. Corrupt existing cache entries are evicted automatically.
-pub async fn ensure_track_audio_cached(track: &Track) -> Result<PathBuf, AppError> {
-    let safe_id = validate_track_id(&track.id)?;
-    let cache_dir = default_cache_dir()?;
-
+fn find_valid_cached_audio(
+    cache_dir: &Path,
+    safe_id: &str,
+    expected_duration_secs: u64,
+) -> Option<PathBuf> {
     for ext in ["mp3", "m4a", "ogg"] {
         let candidate = cache_dir.join(format!("{safe_id}.{ext}"));
         if candidate.is_file() {
-            if is_valid_cached_audio(&candidate, track.duration_secs) {
-                return Ok(candidate);
+            if is_valid_cached_audio(&candidate, expected_duration_secs) {
+                return Some(candidate);
             }
             // Evict corrupt/truncated partial file so the track re-downloads cleanly.
             let _ = fs::remove_file(&candidate);
         }
+    }
+    None
+}
+
+/// Downloads and caches `track` locally as a `rodio`-compatible `.mp3` (when `ffmpeg` is
+/// present) or `.m4a` fallback, using per-track locking to coalesce foreground + prefetch
+/// requests and pruning old entries beyond [`MAX_CACHED_FILES`].
+pub async fn ensure_track_audio_cached(track: &Track) -> Result<PathBuf, AppError> {
+    let safe_id = validate_track_id(&track.id)?;
+    let cache_dir = default_cache_dir()?;
+
+    // Serialize concurrent requests for the same track ID so prefetch + direct play share work.
+    let per_track_lock = track_download_mutex(safe_id);
+    let _in_flight_guard = per_track_lock.lock().await;
+
+    let cache_dir_chk = cache_dir.clone();
+    let safe_id_chk = safe_id.to_owned();
+    let dur = track.duration_secs;
+    if let Ok(Some(hit)) = tokio::task::spawn_blocking(move || {
+        find_valid_cached_audio(&cache_dir_chk, &safe_id_chk, dur)
+    })
+    .await
+    {
+        return Ok(hit);
     }
 
     let ytdlp = resolve_ytdlp_binary().ok_or(AppError::MissingYtDlp)?;
     let validated_url = validate_https_url(&track.source_url)?;
     let ffmpeg_dir = resolve_ffmpeg_dir();
 
-    let cached_path = if let Some(ff_dir) = ffmpeg_dir.as_deref() {
-        match download_and_stage_track(
-            &ytdlp,
-            &validated_url,
-            &cache_dir,
-            safe_id,
-            track.duration_secs,
-            Some(ff_dir),
-        )
-        .await
-        {
-            Ok(path) => path,
-            // Some malformed AAC streams fail ffmpeg MP3 conversion; fall back to native M4A.
-            Err(_) => {
-                download_and_stage_track(
-                    &ytdlp,
-                    &validated_url,
-                    &cache_dir,
-                    safe_id,
-                    track.duration_secs,
-                    None,
-                )
-                .await?
-            }
-        }
-    } else {
-        download_and_stage_track(
-            &ytdlp,
-            &validated_url,
-            &cache_dir,
-            safe_id,
-            track.duration_secs,
-            None,
-        )
-        .await?
-    };
+    let cached_path = download_and_stage_track(
+        &ytdlp,
+        &validated_url,
+        &cache_dir,
+        safe_id,
+        track.duration_secs,
+        ffmpeg_dir.as_deref(),
+    )
+    .await?;
 
-    prune_cache_dir(&cache_dir, MAX_CACHED_FILES);
+    let prune_dir = cache_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || prune_cache_dir(&prune_dir, MAX_CACHED_FILES)).await;
     Ok(cached_path)
 }
 
