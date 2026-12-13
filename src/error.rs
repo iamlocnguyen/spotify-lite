@@ -25,6 +25,14 @@ pub enum AppError {
     #[error("Lỗi mạng: {0}")]
     Network(String),
 
+    /// Spotify OAuth / session error or cancellation.
+    #[error("Lỗi đăng nhập: {0}")]
+    Auth(String),
+
+    /// User cancelled login flow intentionally.
+    #[error("Đã huỷ đăng nhập.")]
+    AuthCancelled,
+
     /// Filesystem I/O failure with context.
     #[error("Lỗi đọc/ghi ({context}): {source}")]
     Io {

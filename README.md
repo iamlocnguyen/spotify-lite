@@ -10,8 +10,10 @@ Type any song or artist name, press Enter, click a track, and listen immediately
 - **Simple, Fast UI:** Search bar, results list, Liked Songs, Recently Played, Play/Pause, Next/Prev, Seekbar, and Volume slider.
 - **Background Playback (System Tray):** Clicking `X` hides the window to the Windows System Tray while music keeps playing. Click the green tray icon to reopen, or right-click for **Mở Spotify Lite / Phát-Tạm dừng / Bài tiếp theo / Thoát hẳn**.
 
-## Run
-Double-click `launch_spotify_lite.vbs` (no console window) or run `target\release\spotify-lite.exe` directly.
+## Install & Run (1-Click)
+Double-click `cai_dat.bat` to automatically build the release binary, install all runtime tools (`yt-dlp`, `ffmpeg`, `ffprobe`, `Deno`, and app icon) into the local `env/` folder, and create the `Spotify Lite` Desktop shortcut.
+
+You can also click the **"Cài đặt"** button inside the app at any time, or launch `target\release\spotify-lite.exe` / `launch_spotify_lite.vbs` directly.
 
 ## Verification
 ```powershell
